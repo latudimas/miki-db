@@ -3,8 +3,10 @@ import type { ColumnDefinition, ColumnType } from "../schema/types";
 import type {
   ColumnAssignment,
   ComparisonOperator,
+  CreateIndexStatement,
   CreateTableStatement,
   DeleteStatement,
+  DropIndexStatement,
   InsertStatement,
   OrderByClause,
   OrderDirection,
@@ -50,7 +52,10 @@ class SqlParser {
       let statement: QueryStatement;
       switch (token.value) {
         case "CREATE":
-          statement = yield* this.parseCreateTable();
+          statement = yield* this.parseCreate();
+          break;
+        case "DROP":
+          statement = yield* this.parseDropIndex();
           break;
         case "INSERT":
           statement = yield* this.parseInsert();
@@ -85,9 +90,86 @@ class SqlParser {
     });
   }
 
-  private parseCreateTable(): Effect.Effect<CreateTableStatement, SqlParseError> {
+  private parseCreate(): Effect.Effect<
+    CreateTableStatement | CreateIndexStatement,
+    SqlParseError
+  > {
     return Effect.gen({ self: this }, function* () {
       yield* this.expectKeyword("CREATE");
+      const next = this.peek();
+      if (next.kind === "KEYWORD" && next.value === "TABLE") {
+        return yield* this.parseCreateTableBody();
+      }
+      if (
+        next.kind === "KEYWORD" &&
+        (next.value === "INDEX" || next.value === "UNIQUE")
+      ) {
+        return yield* this.parseCreateIndexBody();
+      }
+      return yield* this.failAt(
+        next,
+        `Expected TABLE, INDEX, or UNIQUE after CREATE, found '${next.value || next.kind}'`,
+      );
+    });
+  }
+
+  private parseCreateIndexBody(): Effect.Effect<
+    CreateIndexStatement,
+    SqlParseError
+  > {
+    return Effect.gen({ self: this }, function* () {
+      const unique = this.matchKeyword("UNIQUE");
+      yield* this.expectKeyword("INDEX");
+      const indexName = yield* this.expectIdentifier();
+      yield* this.expectKeyword("ON");
+      const table = yield* this.expectIdentifier();
+      yield* this.expectKind("LPAREN");
+
+      const columns: Array<string> = [];
+      while (true) {
+        columns.push(yield* this.expectIdentifier());
+        if (this.peek().kind === "COMMA") {
+          this.advance();
+          continue;
+        }
+        break;
+      }
+      yield* this.expectKind("RPAREN");
+
+      return {
+        kind: "CREATE_INDEX",
+        table,
+        index: {
+          name: indexName,
+          columns,
+          unique,
+        },
+      };
+    });
+  }
+
+  private parseDropIndex(): Effect.Effect<DropIndexStatement, SqlParseError> {
+    return Effect.gen({ self: this }, function* () {
+      yield* this.expectKeyword("DROP");
+      yield* this.expectKeyword("INDEX");
+      const indexName = yield* this.expectIdentifier();
+      let table: string | null = null;
+      if (this.matchKeyword("ON")) {
+        table = yield* this.expectIdentifier();
+      }
+      return {
+        kind: "DROP_INDEX",
+        indexName,
+        table,
+      };
+    });
+  }
+
+  private parseCreateTableBody(): Effect.Effect<
+    CreateTableStatement,
+    SqlParseError
+  > {
+    return Effect.gen({ self: this }, function* () {
       yield* this.expectKeyword("TABLE");
       const tableName = yield* this.expectIdentifier();
       yield* this.expectKind("LPAREN");

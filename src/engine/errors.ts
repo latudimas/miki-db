@@ -31,6 +31,21 @@ export class IndexNotFoundError extends Data.TaggedError("IndexNotFoundError")<{
   readonly columnName: string;
 }> {}
 
+export class IndexAlreadyExistsError extends Data.TaggedError(
+  "IndexAlreadyExistsError",
+)<{
+  readonly tableName: string;
+  readonly indexName: string;
+}> {}
+
+export class UniqueConstraintError extends Data.TaggedError(
+  "UniqueConstraintError",
+)<{
+  readonly tableName: string;
+  readonly indexName: string;
+  readonly columns: ReadonlyArray<string>;
+}> {}
+
 export class TransactionRolledBackError extends Data.TaggedError(
   "TransactionRolledBackError",
 )<{
@@ -45,9 +60,9 @@ export type EngineRecoveryError =
   | TableAlreadyExistsError
   | TableNotFoundError
   | DuplicatePrimaryKeyError
-  | RowNotFoundError;
-
-export type EngineError =
-  | EngineRecoveryError
+  | RowNotFoundError
   | IndexNotFoundError
-  | TransactionRolledBackError;
+  | IndexAlreadyExistsError
+  | UniqueConstraintError;
+
+export type EngineError = EngineRecoveryError | TransactionRolledBackError;

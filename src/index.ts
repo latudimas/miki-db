@@ -89,6 +89,7 @@ export {
   INT64_MAX,
   INT64_MIN,
   booleanToSql,
+  cloneIndexDefinition,
   cloneRow,
   cloneSqlValue,
   cloneTableSchema,
@@ -96,6 +97,7 @@ export {
   sqlToBoolean,
   type ColumnDefinition,
   type ColumnType,
+  type IndexDefinition,
   type PrimaryKeyValue,
   type RowRecord,
   type SqlBoolean,
@@ -117,14 +119,29 @@ export {
 } from "./schema/service";
 export {
   DuplicatePrimaryKeyError,
+  IndexAlreadyExistsError,
   IndexNotFoundError,
   RowNotFoundError,
   TableAlreadyExistsError,
   TableNotFoundError,
   TransactionRolledBackError,
+  UniqueConstraintError,
   type EngineError,
   type EngineRecoveryError,
 } from "./engine/errors";
+export {
+  BPlusTree,
+  type BTreeBound,
+  type BTreeEntry,
+  type BTreeRangeOptions,
+  type KeyComparator,
+} from "./engine/btree";
+export {
+  BTreeTableStore,
+  type IndexRangeQuery,
+  type PrimaryKeyRangeQuery,
+  type RangeColumnBound,
+} from "./engine/btree-table-store";
 export { TableStore } from "./engine/table-store";
 export { DatabaseState } from "./engine/database-state";
 export {
@@ -142,8 +159,10 @@ export {
 export {
   type ColumnAssignment,
   type ComparisonOperator,
+  type CreateIndexStatement,
   type CreateTableStatement,
   type DeleteStatement,
+  type DropIndexStatement,
   type InsertStatement,
   type LogicalOperator,
   type OrderByClause,
@@ -170,8 +189,10 @@ export {
   executeSqlInTx,
   executeStatement,
   executeStatementInTx,
+  type CreateIndexResult,
   type CreateTableResult,
   type DeleteResult,
+  type DropIndexResult,
   type InsertResult,
   type QueryResult,
   type SelectResult,
@@ -180,16 +201,20 @@ export {
   type UpdateResult,
 } from "./query/executor";
 export {
+  CreateIndexBuilder,
   CreateTableBuilder,
   DeleteBuilder,
+  DropIndexBuilder,
   InsertBuilder,
   SelectBuilder,
   UpdateBuilder,
   and,
   blobLit,
   boolLit,
+  createIndex,
   createTable,
   deleteFrom,
+  dropIndex,
   eq,
   gt,
   gte,

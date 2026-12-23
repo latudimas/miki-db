@@ -40,6 +40,16 @@ const applyWalRecord = (
         const table = yield* state.getTable(record.tableName);
         yield* table.delete(record.primaryKey);
       });
+    case "CREATE_INDEX":
+      return Effect.gen(function* () {
+        const table = yield* state.getTable(record.tableName);
+        yield* table.createIndex(record.index);
+      });
+    case "DROP_INDEX":
+      return Effect.gen(function* () {
+        const table = yield* state.getTable(record.tableName);
+        yield* table.dropIndex(record.indexName);
+      });
   }
 };
 

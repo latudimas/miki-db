@@ -1,19 +1,23 @@
 import { Effect } from "effect";
 import { cloneTableSchema, type TableSchema } from "../schema/types";
 import { validateTableSchema, type SchemaError } from "../schema/validator";
-import { TableAlreadyExistsError, TableNotFoundError } from "./errors";
-import { TableStore } from "./table-store";
+import { BTreeTableStore } from "./btree-table-store";
+import {
+  IndexNotFoundError,
+  TableAlreadyExistsError,
+  TableNotFoundError,
+} from "./errors";
 
 export class DatabaseState {
-  private readonly tables: Map<string, TableStore>;
+  private readonly tables: Map<string, BTreeTableStore>;
 
-  constructor(initialTables?: Map<string, TableStore>) {
+  constructor(initialTables?: Map<string, BTreeTableStore>) {
     this.tables = initialTables ?? new Map();
   }
 
   createTable(
     schema: TableSchema,
-  ): Effect.Effect<TableStore, SchemaError | TableAlreadyExistsError> {
+  ): Effect.Effect<BTreeTableStore, SchemaError | TableAlreadyExistsError> {
     return Effect.gen({ self: this }, function* () {
       const validated = yield* validateTableSchema(schema);
       if (this.tables.has(validated.name)) {
@@ -23,18 +27,36 @@ export class DatabaseState {
           }),
         );
       }
-      const store = new TableStore(validated);
+      const store = new BTreeTableStore(validated);
       this.tables.set(validated.name, store);
       return store;
     });
   }
 
-  getTable(tableName: string): Effect.Effect<TableStore, TableNotFoundError> {
+  getTable(
+    tableName: string,
+  ): Effect.Effect<BTreeTableStore, TableNotFoundError> {
     const store = this.tables.get(tableName);
     if (store === undefined) {
       return Effect.fail(new TableNotFoundError({ tableName }));
     }
     return Effect.succeed(store);
+  }
+
+  findTableByIndexName(
+    indexName: string,
+  ): Effect.Effect<BTreeTableStore, IndexNotFoundError> {
+    for (const store of this.tables.values()) {
+      if (store.listIndexes().some((idx) => idx.name === indexName)) {
+        return Effect.succeed(store);
+      }
+    }
+    return Effect.fail(
+      new IndexNotFoundError({
+        tableName: "*",
+        columnName: indexName,
+      }),
+    );
   }
 
   listTables(): ReadonlyArray<TableSchema> {
@@ -46,7 +68,7 @@ export class DatabaseState {
   }
 
   clone(): DatabaseState {
-    const clonedTables = new Map<string, TableStore>();
+    const clonedTables = new Map<string, BTreeTableStore>();
     for (const [name, store] of this.tables.entries()) {
       clonedTables.set(name, store.clone());
     }

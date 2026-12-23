@@ -13,7 +13,7 @@
     "test": "vitest run",
     "test:browser": "vitest run --project browser",
     "playground": "vite --open /test/playground/",
-    "quint:check": "quint typecheck specs/wal.qnt && quint typecheck specs/tx.qnt && quint typecheck specs/outbox.qnt"
+    "quint:check": "quint typecheck specs/wal.qnt && quint typecheck specs/tx.qnt && quint typecheck specs/outbox.qnt && quint typecheck specs/btree.qnt"
   },
   "dependencies": {
     "effect": "4.2.1"

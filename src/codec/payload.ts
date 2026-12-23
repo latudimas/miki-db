@@ -2,6 +2,7 @@ import { Data, Effect } from "effect";
 import {
   type ColumnDefinition,
   type ColumnType,
+  type IndexDefinition,
   type PrimaryKeyValue,
   type RowRecord,
   type SqlValue,
@@ -40,6 +41,18 @@ export type WalRecord =
   | {
       readonly kind: "COMMIT";
       readonly txId: bigint;
+    }
+  | {
+      readonly kind: "CREATE_INDEX";
+      readonly txId: bigint;
+      readonly tableName: string;
+      readonly index: IndexDefinition;
+    }
+  | {
+      readonly kind: "DROP_INDEX";
+      readonly txId: bigint;
+      readonly tableName: string;
+      readonly indexName: string;
     };
 
 const VALUE_TAG_NULL = 0x00;
@@ -388,6 +401,27 @@ export const encodeWalRecordFrame = (
         opType: WalOpType.Commit,
         payload: writer.finish(),
       };
+    case "CREATE_INDEX": {
+      writer.writeString(record.tableName);
+      writer.writeString(record.index.name);
+      writer.writeUint8(record.index.unique ? 1 : 0);
+      writer.writeUint32(record.index.columns.length);
+      for (const colName of record.index.columns) {
+        writer.writeString(colName);
+      }
+      return {
+        opType: WalOpType.CreateIndex,
+        payload: writer.finish(),
+      };
+    }
+    case "DROP_INDEX": {
+      writer.writeString(record.tableName);
+      writer.writeString(record.indexName);
+      return {
+        opType: WalOpType.DropIndex,
+        payload: writer.finish(),
+      };
+    }
   }
 };
 
@@ -494,6 +528,45 @@ export const decodeWalRecordFrame = (
         return {
           kind: "COMMIT",
           txId,
+        };
+      }
+      case WalOpType.CreateIndex: {
+        const tableName = yield* reader.readString();
+        const name = yield* reader.readString();
+        const uniqueByte = yield* reader.readUint8();
+        if (uniqueByte !== 0 && uniqueByte !== 1) {
+          return yield* Effect.fail(
+            new PayloadDecodeError({
+              message: `Invalid unique flag byte: ${uniqueByte}`,
+            }),
+          );
+        }
+        const columnCount = yield* reader.readUint32();
+        const columns: Array<string> = [];
+        for (let index = 0; index < columnCount; index += 1) {
+          columns.push(yield* reader.readString());
+        }
+        yield* reader.ensureExhausted();
+        return {
+          kind: "CREATE_INDEX",
+          txId,
+          tableName,
+          index: {
+            name,
+            columns,
+            unique: uniqueByte === 1,
+          },
+        };
+      }
+      case WalOpType.DropIndex: {
+        const tableName = yield* reader.readString();
+        const indexName = yield* reader.readString();
+        yield* reader.ensureExhausted();
+        return {
+          kind: "DROP_INDEX",
+          txId,
+          tableName,
+          indexName,
         };
       }
     }

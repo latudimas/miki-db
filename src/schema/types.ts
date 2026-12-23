@@ -27,6 +27,12 @@ export interface TableSchema {
   readonly indexes: ReadonlyArray<string>;
 }
 
+export interface IndexDefinition {
+  readonly name: string;
+  readonly columns: ReadonlyArray<string>;
+  readonly unique: boolean;
+}
+
 export const INT64_MIN = -9223372036854775808n;
 export const INT64_MAX = 9223372036854775807n;
 
@@ -80,4 +86,12 @@ export const cloneTableSchema = (schema: TableSchema): TableSchema => ({
     nullable: column.nullable,
   })),
   indexes: [...schema.indexes],
+});
+
+export const cloneIndexDefinition = (
+  definition: IndexDefinition,
+): IndexDefinition => ({
+  name: definition.name,
+  columns: [...definition.columns],
+  unique: definition.unique,
 });

@@ -1,4 +1,8 @@
-import type { SqlBoolean, TableSchema } from "../schema/types";
+import type {
+  IndexDefinition,
+  SqlBoolean,
+  TableSchema,
+} from "../schema/types";
 
 export type SqlLiteral =
   | { readonly kind: "NULL" }
@@ -48,6 +52,18 @@ export interface CreateTableStatement {
   readonly schema: TableSchema;
 }
 
+export interface CreateIndexStatement {
+  readonly kind: "CREATE_INDEX";
+  readonly table: string;
+  readonly index: IndexDefinition;
+}
+
+export interface DropIndexStatement {
+  readonly kind: "DROP_INDEX";
+  readonly indexName: string;
+  readonly table: string | null;
+}
+
 export interface InsertStatement {
   readonly kind: "INSERT";
   readonly table: string;
@@ -80,6 +96,8 @@ export interface SelectStatement {
 
 export type QueryStatement =
   | CreateTableStatement
+  | CreateIndexStatement
+  | DropIndexStatement
   | InsertStatement
   | UpdateStatement
   | DeleteStatement

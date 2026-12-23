@@ -25,6 +25,9 @@ export interface SqlToken {
 const SQL_KEYWORDS = new Set<string>([
   "CREATE",
   "TABLE",
+  "DROP",
+  "UNIQUE",
+  "ON",
   "PRIMARY",
   "KEY",
   "NOT",

@@ -63,11 +63,11 @@ Check off tasks as they pass verification. Each phase includes a short **What Yo
 
 ## Phase 7 — In-Memory B+Tree Index & Dynamic Index DDL
 *What you'll learn: How ordered B+Trees accelerate range scans, composite lookups, and sorted pagination without full-table scans.*
-- [ ] **7.1** Write ADR-0006 (`docs/adr/0006-in-memory-bplus-tree-index.md`) and Quint spec (`specs/btree.qnt`) verifying sorted leaf keys, balanced height, and range-scan equivalence against linear scan
-- [ ] **7.2** Implement pure-TS in-memory B+Tree (`src/engine/btree.ts`) supporting `=`, `<`, `<=`, `>`, `>=`, reverse iteration, duplicate keys, and composite tuple keys
-- [ ] **7.3** Support WAL-persisted `CREATE [UNIQUE] INDEX` and `DROP INDEX` (single & composite columns) with backfill on existing rows and unique constraint enforcement
-- [ ] **7.4** Upgrade query planner/executor (`src/query/executor.ts`) to use B+Tree range scans, composite prefix scans, and index-ordered `ORDER BY` + `LIMIT`
-- [ ] **7.5** Write unit and randomized property tests comparing B+Tree operations and range scans against linear reference scans
+- [x] **7.1** Write ADR-0006 (`docs/adr/0006-in-memory-bplus-tree-index.md`) and Quint spec (`specs/btree.qnt`) verifying sorted leaf keys, balanced height, and range-scan equivalence against linear scan
+- [x] **7.2** Implement pure-TS in-memory B+Tree (`src/engine/btree.ts`) supporting `=`, `<`, `<=`, `>`, `>=`, reverse iteration, duplicate keys, and composite tuple keys
+- [x] **7.3** Support WAL-persisted `CREATE [UNIQUE] INDEX` and `DROP INDEX` (single & composite columns) with backfill on existing rows and unique constraint enforcement
+- [x] **7.4** Upgrade query planner/executor (`src/query/executor.ts`) to use B+Tree range scans, composite prefix scans, and index-ordered `ORDER BY` + `LIMIT`
+- [x] **7.5** Write unit and randomized property tests comparing B+Tree operations and range scans against linear reference scans
 
 ## Phase 8 — WAL Compaction & Checkpointing
 *What you'll learn: Keeping append-only logs bounded and startup replay fast while preserving crash safety during compaction.*

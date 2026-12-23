@@ -213,6 +213,17 @@ const renderQueryResult = (result: QueryResult, elapsedMs: number): void => {
       outputTable.innerHTML = "";
       showSuccess(`Created table '${result.schema.name}'`, timing);
       break;
+    case "CREATE_INDEX":
+      outputTable.innerHTML = "";
+      showSuccess(
+        `Created ${result.index.unique ? "unique " : ""}index '${result.index.name}' on '${result.table}' (${result.index.columns.join(", ")})`,
+        timing,
+      );
+      break;
+    case "DROP_INDEX":
+      outputTable.innerHTML = "";
+      showSuccess(`Dropped index '${result.indexName}'`, timing);
+      break;
     case "INSERT":
       renderRowsTable([result.row]);
       showSuccess("Inserted 1 row", timing);

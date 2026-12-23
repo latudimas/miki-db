@@ -2,7 +2,9 @@ import { Context, Effect, Layer, Semaphore } from "effect";
 import { encodeFrame } from "../codec/frame";
 import { encodeWalRecordFrame, type WalRecord } from "../codec/payload";
 import {
+  cloneIndexDefinition,
   cloneTableSchema,
+  type IndexDefinition,
   type PrimaryKeyValue,
   type RowRecord,
   type SqlValue,
@@ -10,15 +12,21 @@ import {
 } from "../schema/types";
 import type { SchemaError } from "../schema/validator";
 import { StorageAdapter, type StorageError } from "../storage/adapter";
+import type {
+  IndexRangeQuery,
+  PrimaryKeyRangeQuery,
+} from "./btree-table-store";
 import type { DatabaseState } from "./database-state";
 import {
   TransactionRolledBackError,
   type DuplicatePrimaryKeyError,
   type EngineRecoveryError,
+  type IndexAlreadyExistsError,
   type IndexNotFoundError,
   type RowNotFoundError,
   type TableAlreadyExistsError,
   type TableNotFoundError,
+  type UniqueConstraintError,
 } from "./errors";
 import { replayWalFromStorage, type RecoveryReport } from "./replay";
 
@@ -32,19 +40,36 @@ export interface TransactionContext {
   readonly createTable: (
     schema: TableSchema,
   ) => Effect.Effect<TableSchema, SchemaError | TableAlreadyExistsError>;
+  readonly createIndex: (
+    tableName: string,
+    definition: IndexDefinition,
+  ) => Effect.Effect<
+    IndexDefinition,
+    | SchemaError
+    | TableNotFoundError
+    | IndexAlreadyExistsError
+    | UniqueConstraintError
+  >;
+  readonly dropIndex: (
+    indexName: string,
+    tableName?: string,
+  ) => Effect.Effect<void, TableNotFoundError | IndexNotFoundError>;
   readonly insert: (
     tableName: string,
     row: RowRecord,
   ) => Effect.Effect<
     RowRecord,
-    SchemaError | TableNotFoundError | DuplicatePrimaryKeyError
+    | SchemaError
+    | TableNotFoundError
+    | DuplicatePrimaryKeyError
+    | UniqueConstraintError
   >;
   readonly update: (
     tableName: string,
     row: RowRecord,
   ) => Effect.Effect<
     RowRecord,
-    SchemaError | TableNotFoundError | RowNotFoundError
+    SchemaError | TableNotFoundError | RowNotFoundError | UniqueConstraintError
   >;
   readonly delete: (
     tableName: string,
@@ -65,6 +90,21 @@ export interface TransactionContext {
     ReadonlyArray<RowRecord>,
     SchemaError | TableNotFoundError | IndexNotFoundError
   >;
+  readonly scanIndexRange: (
+    tableName: string,
+    indexName: string,
+    query: IndexRangeQuery,
+  ) => Effect.Effect<
+    ReadonlyArray<RowRecord>,
+    SchemaError | TableNotFoundError | IndexNotFoundError
+  >;
+  readonly scanPrimaryKeyRange: (
+    tableName: string,
+    query: PrimaryKeyRangeQuery,
+  ) => Effect.Effect<ReadonlyArray<RowRecord>, SchemaError | TableNotFoundError>;
+  readonly listIndexes: (
+    tableName: string,
+  ) => Effect.Effect<ReadonlyArray<IndexDefinition>, TableNotFoundError>;
   readonly scanAll: (
     tableName: string,
   ) => Effect.Effect<ReadonlyArray<RowRecord>, TableNotFoundError>;
@@ -87,19 +127,45 @@ export interface EngineShape {
     TableSchema,
     SchemaError | TableAlreadyExistsError | StorageError
   >;
+  readonly createIndex: (
+    tableName: string,
+    definition: IndexDefinition,
+  ) => Effect.Effect<
+    IndexDefinition,
+    | SchemaError
+    | TableNotFoundError
+    | IndexAlreadyExistsError
+    | UniqueConstraintError
+    | StorageError
+  >;
+  readonly dropIndex: (
+    indexName: string,
+    tableName?: string,
+  ) => Effect.Effect<
+    void,
+    TableNotFoundError | IndexNotFoundError | StorageError
+  >;
   readonly insert: (
     tableName: string,
     row: RowRecord,
   ) => Effect.Effect<
     RowRecord,
-    SchemaError | TableNotFoundError | DuplicatePrimaryKeyError | StorageError
+    | SchemaError
+    | TableNotFoundError
+    | DuplicatePrimaryKeyError
+    | UniqueConstraintError
+    | StorageError
   >;
   readonly update: (
     tableName: string,
     row: RowRecord,
   ) => Effect.Effect<
     RowRecord,
-    SchemaError | TableNotFoundError | RowNotFoundError | StorageError
+    | SchemaError
+    | TableNotFoundError
+    | RowNotFoundError
+    | UniqueConstraintError
+    | StorageError
   >;
   readonly delete: (
     tableName: string,
@@ -120,6 +186,21 @@ export interface EngineShape {
     ReadonlyArray<RowRecord>,
     SchemaError | TableNotFoundError | IndexNotFoundError
   >;
+  readonly scanIndexRange: (
+    tableName: string,
+    indexName: string,
+    query: IndexRangeQuery,
+  ) => Effect.Effect<
+    ReadonlyArray<RowRecord>,
+    SchemaError | TableNotFoundError | IndexNotFoundError
+  >;
+  readonly scanPrimaryKeyRange: (
+    tableName: string,
+    query: PrimaryKeyRangeQuery,
+  ) => Effect.Effect<ReadonlyArray<RowRecord>, SchemaError | TableNotFoundError>;
+  readonly listIndexes: (
+    tableName: string,
+  ) => Effect.Effect<ReadonlyArray<IndexDefinition>, TableNotFoundError>;
   readonly scanAll: (
     tableName: string,
   ) => Effect.Effect<ReadonlyArray<RowRecord>, TableNotFoundError>;
@@ -189,6 +270,39 @@ export const makeEngine: Effect.Effect<
               return validatedSchema;
             }),
 
+          createIndex: (tableName, definition) =>
+            Effect.gen(function* () {
+              const table = yield* stagedState.getTable(tableName);
+              const created = yield* table.createIndex(definition);
+              const cloned = cloneIndexDefinition(created);
+              stagedWal.push({
+                record: {
+                  kind: "CREATE_INDEX",
+                  txId,
+                  tableName,
+                  index: cloned,
+                },
+              });
+              return cloned;
+            }),
+
+          dropIndex: (indexName, tableName) =>
+            Effect.gen(function* () {
+              const table =
+                tableName !== undefined
+                  ? yield* stagedState.getTable(tableName)
+                  : yield* stagedState.findTableByIndexName(indexName);
+              yield* table.dropIndex(indexName);
+              stagedWal.push({
+                record: {
+                  kind: "DROP_INDEX",
+                  txId,
+                  tableName: table.schema.name,
+                  indexName,
+                },
+              });
+            }),
+
           insert: (tableName, row) =>
             Effect.gen(function* () {
               const table = yield* stagedState.getTable(tableName);
@@ -248,6 +362,24 @@ export const makeEngine: Effect.Effect<
               return yield* table.findByIndex(columnName, value);
             }),
 
+          scanIndexRange: (tableName, indexName, query) =>
+            Effect.gen(function* () {
+              const table = yield* stagedState.getTable(tableName);
+              return yield* table.scanIndexRange(indexName, query);
+            }),
+
+          scanPrimaryKeyRange: (tableName, query) =>
+            Effect.gen(function* () {
+              const table = yield* stagedState.getTable(tableName);
+              return yield* table.scanPrimaryKeyRange(query);
+            }),
+
+          listIndexes: (tableName) =>
+            Effect.gen(function* () {
+              const table = yield* stagedState.getTable(tableName);
+              return table.listIndexes();
+            }),
+
           scanAll: (tableName) =>
             Effect.gen(function* () {
               const table = yield* stagedState.getTable(tableName);
@@ -304,6 +436,10 @@ export const makeEngine: Effect.Effect<
     recoveryReport: replayOutcome.report,
     transaction,
     createTable: (schema) => transaction((tx) => tx.createTable(schema)),
+    createIndex: (tableName, definition) =>
+      transaction((tx) => tx.createIndex(tableName, definition)),
+    dropIndex: (indexName, tableName) =>
+      transaction((tx) => tx.dropIndex(indexName, tableName)),
     insert: (tableName, row) => transaction((tx) => tx.insert(tableName, row)),
     update: (tableName, row) => transaction((tx) => tx.update(tableName, row)),
     delete: (tableName, primaryKey) =>
@@ -317,6 +453,21 @@ export const makeEngine: Effect.Effect<
       Effect.gen(function* () {
         const table = yield* liveState.getTable(tableName);
         return yield* table.findByIndex(columnName, value);
+      }),
+    scanIndexRange: (tableName, indexName, query) =>
+      Effect.gen(function* () {
+        const table = yield* liveState.getTable(tableName);
+        return yield* table.scanIndexRange(indexName, query);
+      }),
+    scanPrimaryKeyRange: (tableName, query) =>
+      Effect.gen(function* () {
+        const table = yield* liveState.getTable(tableName);
+        return yield* table.scanPrimaryKeyRange(query);
+      }),
+    listIndexes: (tableName) =>
+      Effect.gen(function* () {
+        const table = yield* liveState.getTable(tableName);
+        return table.listIndexes();
       }),
     scanAll: (tableName) =>
       Effect.gen(function* () {

@@ -1,3 +1,4 @@
+// deprecated
 import { Effect } from "effect";
 import {
   cloneRow,

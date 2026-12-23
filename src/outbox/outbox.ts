@@ -12,6 +12,7 @@ import type {
   TableAlreadyExistsError,
   TableNotFoundError,
   TransactionRolledBackError,
+  UniqueConstraintError,
 } from "../engine/errors";
 import {
   encodeTypedIndexKey,
@@ -62,6 +63,7 @@ export interface OutboxTransactionContext {
     | TableNotFoundError
     | DuplicatePrimaryKeyError
     | RowNotFoundError
+    | UniqueConstraintError
   >;
   readonly update: (
     tableName: string,
@@ -73,6 +75,7 @@ export interface OutboxTransactionContext {
     | TableNotFoundError
     | DuplicatePrimaryKeyError
     | RowNotFoundError
+    | UniqueConstraintError
   >;
   readonly softDelete: (
     tableName: string,
@@ -84,6 +87,7 @@ export interface OutboxTransactionContext {
     | TableNotFoundError
     | DuplicatePrimaryKeyError
     | RowNotFoundError
+    | UniqueConstraintError
   >;
   readonly getByPrimaryKey: (
     tableName: string,
@@ -138,6 +142,7 @@ export interface OutboxShape {
     | TableNotFoundError
     | DuplicatePrimaryKeyError
     | RowNotFoundError
+    | UniqueConstraintError
     | StorageError
   >;
   readonly update: (
@@ -150,6 +155,7 @@ export interface OutboxShape {
     | TableNotFoundError
     | DuplicatePrimaryKeyError
     | RowNotFoundError
+    | UniqueConstraintError
     | StorageError
   >;
   readonly softDelete: (
@@ -162,6 +168,7 @@ export interface OutboxShape {
     | TableNotFoundError
     | DuplicatePrimaryKeyError
     | RowNotFoundError
+    | UniqueConstraintError
     | StorageError
   >;
   readonly listPending: () => Effect.Effect<
@@ -180,6 +187,7 @@ export interface OutboxShape {
     | SchemaError
     | TableNotFoundError
     | RowNotFoundError
+    | UniqueConstraintError
     | PayloadDecodeError
     | StorageError
   >;
@@ -254,7 +262,11 @@ const upsertTombstoneInTx = (
   deleted: SqlBoolean,
 ): Effect.Effect<
   void,
-  SchemaError | TableNotFoundError | DuplicatePrimaryKeyError | RowNotFoundError
+  | SchemaError
+  | TableNotFoundError
+  | DuplicatePrimaryKeyError
+  | RowNotFoundError
+  | UniqueConstraintError
 > =>
   Effect.gen(function* () {
     const tombstoneKey = buildTombstoneKey(tableName, rowKey);

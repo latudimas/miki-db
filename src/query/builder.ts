@@ -9,8 +9,10 @@ import type { StorageError } from "../storage/adapter";
 import type {
   ColumnAssignment,
   ComparisonOperator,
+  CreateIndexStatement,
   CreateTableStatement,
   DeleteStatement,
+  DropIndexStatement,
   InsertStatement,
   OrderByClause,
   OrderDirection,
@@ -22,8 +24,10 @@ import type {
 import {
   executeStatement,
   executeStatementInTx,
+  type CreateIndexResult,
   type CreateTableResult,
   type DeleteResult,
+  type DropIndexResult,
   type InsertResult,
   type SelectResult,
   type StatementExecutionError,
@@ -483,8 +487,112 @@ export class SelectBuilder {
   }
 }
 
+export class CreateIndexBuilder {
+  constructor(
+    private readonly indexName: string,
+    private readonly tableName: string = "",
+    private readonly cols: ReadonlyArray<string> = [],
+    private readonly isUnique: boolean = false,
+  ) {}
+
+  on(tableName: string, ...columns: ReadonlyArray<string>): CreateIndexBuilder {
+    return new CreateIndexBuilder(
+      this.indexName,
+      tableName,
+      columns,
+      this.isUnique,
+    );
+  }
+
+  unique(enabled: boolean = true): CreateIndexBuilder {
+    return new CreateIndexBuilder(
+      this.indexName,
+      this.tableName,
+      this.cols,
+      enabled,
+    );
+  }
+
+  toAst(): CreateIndexStatement {
+    return {
+      kind: "CREATE_INDEX",
+      table: this.tableName,
+      index: {
+        name: this.indexName,
+        columns: this.cols,
+        unique: this.isUnique,
+      },
+    };
+  }
+
+  execute(): Effect.Effect<CreateIndexResult, StatementExecutionError, Engine> {
+    return Effect.map(
+      executeStatement(this.toAst()),
+      (result) => result as CreateIndexResult,
+    );
+  }
+
+  executeInTx(
+    tx: TransactionContext,
+  ): Effect.Effect<
+    CreateIndexResult,
+    Exclude<StatementExecutionError, StorageError>
+  > {
+    return Effect.map(
+      executeStatementInTx(tx, this.toAst()),
+      (result) => result as CreateIndexResult,
+    );
+  }
+}
+
+export class DropIndexBuilder {
+  constructor(
+    private readonly indexName: string,
+    private readonly tableName: string | null = null,
+  ) {}
+
+  on(tableName: string): DropIndexBuilder {
+    return new DropIndexBuilder(this.indexName, tableName);
+  }
+
+  toAst(): DropIndexStatement {
+    return {
+      kind: "DROP_INDEX",
+      indexName: this.indexName,
+      table: this.tableName,
+    };
+  }
+
+  execute(): Effect.Effect<DropIndexResult, StatementExecutionError, Engine> {
+    return Effect.map(
+      executeStatement(this.toAst()),
+      (result) => result as DropIndexResult,
+    );
+  }
+
+  executeInTx(
+    tx: TransactionContext,
+  ): Effect.Effect<
+    DropIndexResult,
+    Exclude<StatementExecutionError, StorageError>
+  > {
+    return Effect.map(
+      executeStatementInTx(tx, this.toAst()),
+      (result) => result as DropIndexResult,
+    );
+  }
+}
+
 export const createTable = (tableName: string): CreateTableBuilder =>
   new CreateTableBuilder(tableName);
+
+export const createIndex = (indexName: string): CreateIndexBuilder =>
+  new CreateIndexBuilder(indexName);
+
+export const dropIndex = (
+  indexName: string,
+  tableName?: string,
+): DropIndexBuilder => new DropIndexBuilder(indexName, tableName ?? null);
 
 export const insertInto = (tableName: string): InsertBuilder =>
   new InsertBuilder(tableName);
