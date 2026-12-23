@@ -56,3 +56,43 @@ Check off tasks as they pass verification. Each phase includes a short **What Yo
 - [x] **6.2** Add multi-tab write coordination via `navigator.locks`
 - [x] **6.3** Implement browser integration tests in `test/browser/` verifying persistence across reloads and simulated crashes
 - [x] **6.4** Verify zero `node:*` / `bun:*` imports in `src/` and pass `pnpm test:browser`
+
+---
+
+# Post-MVP — Core Database Engine Upgrades
+
+## Phase 7 — In-Memory B+Tree Index & Dynamic Index DDL
+*What you'll learn: How ordered B+Trees accelerate range scans, composite lookups, and sorted pagination without full-table scans.*
+- [ ] **7.1** Write ADR-0006 (`docs/adr/0006-in-memory-bplus-tree-index.md`) and Quint spec (`specs/btree.qnt`) verifying sorted leaf keys, balanced height, and range-scan equivalence against linear scan
+- [ ] **7.2** Implement pure-TS in-memory B+Tree (`src/engine/btree.ts`) supporting `=`, `<`, `<=`, `>`, `>=`, reverse iteration, duplicate keys, and composite tuple keys
+- [ ] **7.3** Support WAL-persisted `CREATE [UNIQUE] INDEX` and `DROP INDEX` (single & composite columns) with backfill on existing rows and unique constraint enforcement
+- [ ] **7.4** Upgrade query planner/executor (`src/query/executor.ts`) to use B+Tree range scans, composite prefix scans, and index-ordered `ORDER BY` + `LIMIT`
+- [ ] **7.5** Write unit and randomized property tests comparing B+Tree operations and range scans against linear reference scans
+
+## Phase 8 — WAL Compaction & Checkpointing
+*What you'll learn: Keeping append-only logs bounded and startup replay fast while preserving crash safety during compaction.*
+- [ ] **8.1** Write Quint spec (`specs/compaction.qnt`) verifying zero data loss across crashes before, during, or after snapshot + WAL rotation
+- [ ] **8.2** Implement binary checkpoint snapshot codec (`src/codec/snapshot.ts`) for schemas, live rows, and system tables (`_outbox`, `_tombstones`)
+- [ ] **8.3** Implement atomic `checkpoint()` and WAL truncation/rotation (`src/engine/compaction.ts`) with optional auto-compaction threshold
+- [ ] **8.4** Write unit and OPFS browser tests simulating crashes mid-checkpoint and verifying recovery completeness
+
+## Phase 9 — SQL Completeness & Query Planner Upgrades
+*What you'll learn: Safe query binding, richer SQL expressions, aggregations, and multi-index planning.*
+- [ ] **9.1** Add parameterized query bindings (`?` placeholders) to SQL parser, AST, and executor
+- [ ] **9.2** Add `CREATE TABLE IF NOT EXISTS`, `DROP TABLE [IF EXISTS]`, `BETWEEN`, `IN (...)`, and `LIKE`
+- [ ] **9.3** Add aggregates and grouping (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `GROUP BY`, `HAVING`) with `bigint`-safe integer accumulation
+- [ ] **9.4** Upgrade planner with multi-index `OR` union and `AND` intersection
+- [ ] **9.5** Write SQL + query builder parity tests for all new clauses and aggregates
+
+## Phase 10 — Worker Outbox Parity, Reactive Queries & Diagnostics
+*What you'll learn: Exposing full transactional outbox semantics over Web Workers and streaming live query updates via Effect.*
+- [ ] **10.1** Expose tracked mutations (`trackTable`, `insert`, `update`, `softDelete` with `_outbox` and `_tombstones`) over Worker RPC (`src/storage/worker.ts`, `src/storage/worker-client.ts`)
+- [ ] **10.2** Add reactive table/query change notifications using Effect `PubSub` / `Stream` emitted atomically after transaction commit
+- [ ] **10.3** Add `EXPLAIN` query plan inspection (`scanType`, `usedIndex`, range bounds) and engine storage/table stats
+- [ ] **10.4** Write unit and browser Worker tests covering Worker outbox capture and reactive updates
+
+## Phase 11 — Cross-Browser Verification, Fuzzing & Packaging
+*What you'll learn: Hardening the engine across browser engines and shipping a clean, typed ESM package.*
+- [ ] **11.1** Add WebKit (Safari) browser test target alongside Chromium in `vitest.config.ts`
+- [ ] **11.2** Add randomized crash-recovery and concurrency fuzz tests validating TypeScript behavior against Quint specs
+- [ ] **11.3** Configure ESM + `.d.ts` build (`dist/`), `package.json` `exports` map (including Web Worker entry), `LICENSE`, and GitHub Actions CI (`quint`, `typecheck`, `test`, `test:browser`)
