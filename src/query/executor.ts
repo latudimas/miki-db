@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import { Effect, Stream } from "effect";
 import type { RangeColumnBound } from "../engine/btree-table-store";
 import {
   Engine,
@@ -35,6 +35,7 @@ import type {
   DeleteStatement,
   DropIndexStatement,
   DropTableStatement,
+  ExplainStatement,
   HavingExpr,
   HavingTarget,
   InsertStatement,
@@ -98,6 +99,41 @@ export interface SelectResult {
   readonly usedIndex: string | null;
 }
 
+export type ScanType =
+  | "PRIMARY_KEY_LOOKUP"
+  | "PRIMARY_KEY_RANGE"
+  | "INDEX_SCAN"
+  | "INDEX_RANGE"
+  | "INDEX_IN"
+  | "INDEX_INTERSECTION"
+  | "INDEX_UNION"
+  | "FULL_SCAN";
+
+export interface QueryPlanRangeBounds {
+  readonly column: string;
+  readonly lower: RangeColumnBound | null;
+  readonly upper: RangeColumnBound | null;
+}
+
+export interface QueryPlan {
+  readonly table: string;
+  readonly scanType: ScanType;
+  readonly usedIndex: string | null;
+  readonly indexColumns: ReadonlyArray<string>;
+  readonly prefixValues: ReadonlyArray<SqlValue>;
+  readonly rangeBounds: QueryPlanRangeBounds | null;
+  readonly orderSatisfiedByIndex: boolean;
+  readonly reverse: boolean;
+  readonly limitPushdown: number | null;
+  readonly hasAggregates: boolean;
+  readonly groupBy: ReadonlyArray<string>;
+}
+
+export interface ExplainResult {
+  readonly kind: "EXPLAIN";
+  readonly plan: QueryPlan;
+}
+
 export type QueryResult =
   | CreateTableResult
   | DropTableResult
@@ -106,7 +142,8 @@ export type QueryResult =
   | InsertResult
   | UpdateResult
   | DeleteResult
-  | SelectResult;
+  | SelectResult
+  | ExplainResult;
 
 export type StatementExecutionError =
   | QueryExecutionError
@@ -289,6 +326,17 @@ const bindStatementParams = (
           ...statement,
           where,
           ...(having !== undefined ? { having } : {}),
+        };
+      });
+    case "EXPLAIN":
+      return Effect.gen(function* () {
+        const inner = (yield* bindStatementParams(
+          statement.statement,
+          params,
+        )) as SelectStatement;
+        return {
+          kind: "EXPLAIN" as const,
+          statement: inner,
         };
       });
   }
@@ -2016,6 +2064,352 @@ const executeSelectWithReader = (
     };
   });
 
+const explainConjunctivePlan = (
+  reader: ReadableEngine,
+  schema: TableSchema,
+  where: WhereExpr | null,
+  orderBy: ReadonlyArray<OrderByClause>,
+  pushdownLimit: number | null,
+  hasAggregates: boolean,
+  groupBy: ReadonlyArray<string>,
+): Effect.Effect<
+  QueryPlan,
+  QueryExecutionError | SchemaError | TableNotFoundError | IndexNotFoundError
+> =>
+  Effect.gen(function* () {
+    const { byColumn, hasResidualNonIndexClauses } =
+      collectConjunctivePredicates(where);
+    const secondaryIndexes = yield* reader.listIndexes(schema.name);
+    const candidates: Array<CandidatePlan> = [];
+
+    const evaluateCandidate = (
+      isPrimaryKey: boolean,
+      indexName: string,
+      columns: ReadonlyArray<string>,
+      unique: boolean,
+    ): void => {
+      let prefixEqCount = 0;
+      while (prefixEqCount < columns.length) {
+        const colName = columns[prefixEqCount]!;
+        const colPred = byColumn.get(colName);
+        if (colPred !== undefined && colPred.equalities.length > 0) {
+          prefixEqCount += 1;
+        } else {
+          break;
+        }
+      }
+
+      let hasLower = false;
+      let hasUpper = false;
+      let hasInList = false;
+      if (prefixEqCount < columns.length) {
+        const nextColName = columns[prefixEqCount]!;
+        const nextPred = byColumn.get(nextColName);
+        if (nextPred !== undefined) {
+          hasLower = nextPred.lowers.length > 0;
+          hasUpper = nextPred.uppers.length > 0;
+          if (!hasLower && !hasUpper && nextPred.inLists.length > 0) {
+            hasInList = true;
+          }
+        }
+      }
+      const hasRange = hasLower || hasUpper;
+
+      const orderCheck = hasInList
+        ? { matches: false, reverse: false }
+        : checkIndexOrderMatch(columns, prefixEqCount, orderBy);
+      const orderSatisfied =
+        orderBy.length === 0
+          ? false
+          : orderCheck.matches ||
+            (unique && prefixEqCount === columns.length);
+
+      let score = 0;
+      if (isPrimaryKey && prefixEqCount === 1) {
+        score = 1000;
+      } else if (unique && prefixEqCount === columns.length) {
+        score = 900;
+      } else {
+        score += prefixEqCount * 100;
+        if (hasLower && hasUpper) {
+          score += 60;
+        } else if (hasRange) {
+          score += 40;
+        } else if (hasInList) {
+          score += 50;
+        }
+        if (orderCheck.matches) {
+          score += 30;
+        }
+      }
+
+      if (score <= 0) {
+        return;
+      }
+
+      const coveredColumns = new Set<string>(columns.slice(0, prefixEqCount));
+      if (hasRange || hasInList) {
+        coveredColumns.add(columns[prefixEqCount]!);
+      }
+
+      let allWhereCovered = !hasResidualNonIndexClauses && !hasInList;
+      for (const [colName, pred] of byColumn.entries()) {
+        if (!coveredColumns.has(colName)) {
+          allWhereCovered = false;
+          break;
+        }
+        if (pred.equalities.length > 1 || pred.inLists.length > 0) {
+          allWhereCovered = false;
+          break;
+        }
+        if (
+          pred.equalities.length > 0 &&
+          (pred.lowers.length > 0 || pred.uppers.length > 0)
+        ) {
+          allWhereCovered = false;
+          break;
+        }
+      }
+
+      if (hasUpper && !hasLower) {
+        const rangeCol = schema.columns.find(
+          (c) => c.name === columns[prefixEqCount],
+        );
+        if (rangeCol?.nullable === true) {
+          allWhereCovered = false;
+        }
+      }
+
+      const canPushdownLimit =
+        pushdownLimit !== null &&
+        allWhereCovered &&
+        (orderBy.length === 0 || orderSatisfied);
+
+      candidates.push({
+        score,
+        isPrimaryKey,
+        indexName,
+        columns,
+        prefixEqCount,
+        hasRange,
+        hasInList,
+        orderSatisfied,
+        reverse: orderCheck.reverse,
+        canPushdownLimit,
+        coveredColumns,
+      });
+    };
+
+    evaluateCandidate(true, schema.primaryKey, [schema.primaryKey], true);
+    for (const index of secondaryIndexes) {
+      evaluateCandidate(false, index.name, index.columns, index.unique);
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    const best = candidates[0];
+
+    if (best === undefined) {
+      return {
+        table: schema.name,
+        scanType: "FULL_SCAN",
+        usedIndex: null,
+        indexColumns: [],
+        prefixValues: [],
+        rangeBounds: null,
+        orderSatisfiedByIndex: false,
+        reverse: false,
+        limitPushdown: null,
+        hasAggregates,
+        groupBy,
+      };
+    }
+
+    if (best.score < 900 && best.coveredColumns.size > 0) {
+      const intersectingPlans: Array<CandidatePlan> = [best];
+      const covered = new Set<string>(best.coveredColumns);
+
+      for (let i = 1; i < candidates.length; i += 1) {
+        const nextPlan = candidates[i]!;
+        if (nextPlan.coveredColumns.size === 0) {
+          continue;
+        }
+        let addsNewColumn = false;
+        for (const col of nextPlan.coveredColumns) {
+          if (!covered.has(col)) {
+            addsNewColumn = true;
+            break;
+          }
+        }
+        if (addsNewColumn) {
+          intersectingPlans.push(nextPlan);
+          for (const col of nextPlan.coveredColumns) {
+            covered.add(col);
+          }
+        }
+      }
+
+      if (intersectingPlans.length >= 2) {
+        return {
+          table: schema.name,
+          scanType: "INDEX_INTERSECTION",
+          usedIndex: intersectingPlans.map((p) => p.indexName).join("&"),
+          indexColumns: Array.from(covered),
+          prefixValues: [],
+          rangeBounds: null,
+          orderSatisfiedByIndex: false,
+          reverse: false,
+          limitPushdown: null,
+          hasAggregates,
+          groupBy,
+        };
+      }
+    }
+
+    const prefixValues: Array<SqlValue> = [];
+    for (let i = 0; i < best.prefixEqCount; i += 1) {
+      const colName = best.columns[i]!;
+      const colDef = yield* findColumn(schema, colName);
+      const litVal = byColumn.get(colName)!.equalities[0]!;
+      prefixValues.push(
+        yield* resolveLiteralForColumn(schema.name, colDef, litVal),
+      );
+    }
+
+    let rangeBounds: QueryPlanRangeBounds | null = null;
+    if (best.hasRange) {
+      const rangeColName = best.columns[best.prefixEqCount]!;
+      const rangeColDef = yield* findColumn(schema, rangeColName);
+      const resolved = yield* resolveTightestRangeBounds(
+        schema.name,
+        rangeColDef,
+        byColumn.get(rangeColName)!,
+      );
+      rangeBounds = {
+        column: rangeColName,
+        lower: resolved.lower ?? null,
+        upper: resolved.upper ?? null,
+      };
+    }
+
+    const scanType: ScanType = best.isPrimaryKey
+      ? best.prefixEqCount === 1
+        ? "PRIMARY_KEY_LOOKUP"
+        : best.hasInList
+          ? "INDEX_IN"
+          : "PRIMARY_KEY_RANGE"
+      : best.hasInList
+        ? "INDEX_IN"
+        : best.hasRange
+          ? "INDEX_RANGE"
+          : "INDEX_SCAN";
+
+    return {
+      table: schema.name,
+      scanType,
+      usedIndex: best.indexName,
+      indexColumns: [...best.columns],
+      prefixValues,
+      rangeBounds,
+      orderSatisfiedByIndex: best.orderSatisfied,
+      reverse: best.reverse,
+      limitPushdown: best.canPushdownLimit ? pushdownLimit : null,
+      hasAggregates,
+      groupBy,
+    };
+  });
+
+const explainSelectWithReader = (
+  reader: ReadableEngine,
+  statement: SelectStatement,
+): Effect.Effect<
+  ExplainResult,
+  QueryExecutionError | SchemaError | TableNotFoundError | IndexNotFoundError
+> =>
+  Effect.gen(function* () {
+    const schema = yield* reader.getTableSchema(statement.table);
+    const groupBy = statement.groupBy ? [...statement.groupBy] : [];
+    const hasAggregates =
+      groupBy.length > 0 ||
+      (statement.selectItems !== undefined &&
+        statement.selectItems.some((item) => item.kind === "AGGREGATE"));
+    const startOffset = statement.offset ?? 0;
+    const pushdownLimit =
+      !hasAggregates && statement.limit !== null
+        ? startOffset + statement.limit
+        : null;
+    const orderForPlan = hasAggregates ? [] : statement.orderBy;
+
+    if (
+      statement.where !== null &&
+      statement.where.kind === "LOGICAL" &&
+      statement.where.operator === "OR"
+    ) {
+      const branches = flattenOrBranches(statement.where);
+      const branchPlans: Array<QueryPlan> = [];
+      let allIndexed = true;
+
+      for (const branch of branches) {
+        const plan = yield* explainConjunctivePlan(
+          reader,
+          schema,
+          branch,
+          [],
+          null,
+          hasAggregates,
+          groupBy,
+        );
+        if (plan.usedIndex === null) {
+          allIndexed = false;
+          break;
+        }
+        branchPlans.push(plan);
+      }
+
+      if (allIndexed) {
+        const names: Array<string> = [];
+        const cols = new Set<string>();
+        for (const p of branchPlans) {
+          if (p.usedIndex !== null && !names.includes(p.usedIndex)) {
+            names.push(p.usedIndex);
+          }
+          for (const col of p.indexColumns) {
+            cols.add(col);
+          }
+        }
+        return {
+          kind: "EXPLAIN" as const,
+          plan: {
+            table: schema.name,
+            scanType: "INDEX_UNION",
+            usedIndex: names.join("|"),
+            indexColumns: Array.from(cols),
+            prefixValues: [],
+            rangeBounds: null,
+            orderSatisfiedByIndex: false,
+            reverse: false,
+            limitPushdown: null,
+            hasAggregates,
+            groupBy,
+          },
+        };
+      }
+    }
+
+    const plan = yield* explainConjunctivePlan(
+      reader,
+      schema,
+      statement.where,
+      orderForPlan,
+      pushdownLimit,
+      hasAggregates,
+      groupBy,
+    );
+    return {
+      kind: "EXPLAIN" as const,
+      plan,
+    };
+  });
+
 export const executeStatementInTx = (
   tx: TransactionContext,
   statement: QueryStatement,
@@ -2040,6 +2434,8 @@ export const executeStatementInTx = (
         return yield* executeDeleteInTx(tx, bound);
       case "SELECT":
         return yield* executeSelectWithReader(tx, bound);
+      case "EXPLAIN":
+        return yield* explainSelectWithReader(tx, bound.statement);
     }
   });
 
@@ -2053,8 +2449,75 @@ export const executeStatement = (
     if (bound.kind === "SELECT") {
       return yield* executeSelectWithReader(engine, bound);
     }
+    if (bound.kind === "EXPLAIN") {
+      return yield* explainSelectWithReader(engine, bound.statement);
+    }
     return yield* engine.transaction((tx) => executeStatementInTx(tx, bound));
   });
+
+export const explainStatement = (
+  statement: SelectStatement,
+  params?: ReadonlyArray<SqlValue>,
+): Effect.Effect<ExplainResult, StatementExecutionError, Engine> =>
+  Effect.map(
+    executeStatement({ kind: "EXPLAIN", statement }, params),
+    (res) => res as ExplainResult,
+  );
+
+export const explainSql = (
+  sql: string,
+  params?: ReadonlyArray<SqlValue>,
+): Effect.Effect<ExplainResult, SqlExecutionError, Engine> =>
+  Effect.gen(function* () {
+    const parsed = yield* parseSql(sql);
+    if (parsed.kind === "EXPLAIN") {
+      return yield* explainStatement(parsed.statement, params);
+    }
+    if (parsed.kind === "SELECT") {
+      return yield* explainStatement(parsed, params);
+    }
+    return yield* Effect.fail(
+      new QueryExecutionError({
+        message: `EXPLAIN currently supports SELECT statements, received ${parsed.kind}`,
+      }),
+    );
+  });
+
+export const watchStatement = (
+  statement: SelectStatement,
+  params?: ReadonlyArray<SqlValue>,
+): Stream.Stream<SelectResult, StatementExecutionError, Engine> =>
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const engine = yield* Engine;
+      const runOnce = Effect.map(
+        executeStatement(statement, params),
+        (res) => res as SelectResult,
+      );
+      const updates = engine
+        .tableChanges(statement.table)
+        .pipe(Stream.mapEffect(() => runOnce));
+      return Stream.concat(Stream.fromEffect(runOnce), updates);
+    }),
+  );
+
+export const watchSql = (
+  sql: string,
+  params?: ReadonlyArray<SqlValue>,
+): Stream.Stream<SelectResult, SqlExecutionError, Engine> =>
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const parsed = yield* parseSql(sql);
+      if (parsed.kind !== "SELECT") {
+        return yield* Effect.fail(
+          new QueryExecutionError({
+            message: `watchSql requires a SELECT statement, received ${parsed.kind}`,
+          }),
+        );
+      }
+      return watchStatement(parsed, params);
+    }),
+  );
 
 export const executeSql = (
   sql: string,

@@ -1,11 +1,12 @@
-import { Cause, Effect, Exit, Layer } from "effect";
+import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect";
 import {
   Engine,
   makeEngineWithOptions,
   type EngineShape,
+  type TableChangeEvent,
 } from "../engine/engine";
 import { makeOutbox, type OutboxShape } from "../outbox/outbox";
-import { executeSql, executeStatement } from "../query/executor";
+import { executeSql, executeStatement, explainSql } from "../query/executor";
 import { StorageAdapter } from "./adapter";
 import {
   makeNavigatorWriteLock,
@@ -18,13 +19,14 @@ import {
   type OpfsStorageHandle,
 } from "./opfs";
 import type {
+  WorkerOutboundMessage,
   WorkerRequest,
   WorkerResponse,
   WorkerResponseData,
 } from "./worker-protocol";
 
 export interface WorkerPortLike {
-  postMessage(message: WorkerResponse): void;
+  postMessage(message: WorkerOutboundMessage): void;
   addEventListener(
     type: "message",
     listener: (event: { readonly data: WorkerRequest }) => void,
@@ -34,6 +36,7 @@ export interface WorkerPortLike {
 export interface WorkerHostOptions {
   readonly writeLock?: WriteLockShape;
   readonly getRootDirectory?: () => Promise<OpfsDirectoryLike>;
+  readonly onChangeEvent?: (event: TableChangeEvent) => void;
 }
 
 interface ActiveWorkerSession {
@@ -42,6 +45,7 @@ interface ActiveWorkerSession {
   readonly engine: EngineShape;
   readonly outbox: OutboxShape;
   readonly engineLayer: Layer.Layer<Engine>;
+  readonly changeFiber: Fiber.Fiber<void, never> | null;
 }
 
 const extractTaggedError = (
@@ -69,6 +73,12 @@ const extractTaggedError = (
   };
 };
 
+const notOpenError = (): Effect.Effect<never, unknown> =>
+  Effect.fail({
+    _tag: "WorkerNotOpenError",
+    message: "Database session is not open in worker",
+  });
+
 export const createWorkerMessageProcessor = (
   options: WorkerHostOptions = {},
 ): ((request: WorkerRequest) => Promise<WorkerResponse>) => {
@@ -82,6 +92,9 @@ export const createWorkerMessageProcessor = (
       }
       const current = session;
       session = null;
+      if (current.changeFiber !== null) {
+        yield* Fiber.interrupt(current.changeFiber);
+      }
       yield* Effect.ignore(current.storageHandle.close());
       yield* current.lockLease.release();
     });
@@ -107,9 +120,7 @@ export const createWorkerMessageProcessor = (
             ...(options.getRootDirectory !== undefined
               ? { getRootDirectory: options.getRootDirectory }
               : {}),
-          }).pipe(
-            Effect.onError(() => lockLease.release()),
-          );
+          }).pipe(Effect.onError(() => lockLease.release()));
 
           const storageLayer = Layer.succeed(
             StorageAdapter,
@@ -139,12 +150,24 @@ export const createWorkerMessageProcessor = (
             ),
           );
 
+          const changeFiber =
+            options.onChangeEvent !== undefined
+              ? Effect.runFork(
+                  Stream.runForEach(initialized.engine.changes, (event) =>
+                    Effect.sync(() => {
+                      options.onChangeEvent!(event);
+                    }),
+                  ),
+                )
+              : null;
+
           session = {
             storageHandle,
             lockLease,
             engine: initialized.engine,
             outbox: initialized.outbox,
             engineLayer: initialized.engineLayer,
+            changeFiber,
           };
 
           return {
@@ -162,10 +185,7 @@ export const createWorkerMessageProcessor = (
       case "EXEC_SQL":
         return Effect.gen(function* () {
           if (session === null) {
-            return yield* Effect.fail({
-              _tag: "WorkerNotOpenError",
-              message: "Database session is not open in worker",
-            });
+            return yield* notOpenError();
           }
           return yield* executeSql(request.sql, request.params).pipe(
             Effect.provide(session.engineLayer),
@@ -175,10 +195,7 @@ export const createWorkerMessageProcessor = (
       case "EXEC_STATEMENT":
         return Effect.gen(function* () {
           if (session === null) {
-            return yield* Effect.fail({
-              _tag: "WorkerNotOpenError",
-              message: "Database session is not open in worker",
-            });
+            return yield* notOpenError();
           }
           return yield* executeStatement(
             request.statement,
@@ -186,46 +203,135 @@ export const createWorkerMessageProcessor = (
           ).pipe(Effect.provide(session.engineLayer));
         });
 
+      case "EXPLAIN_SQL":
+        return Effect.gen(function* () {
+          if (session === null) {
+            return yield* notOpenError();
+          }
+          return yield* explainSql(request.sql, request.params).pipe(
+            Effect.provide(session.engineLayer),
+          );
+        });
+
       case "LIST_TABLES":
         return Effect.gen(function* () {
           if (session === null) {
-            return yield* Effect.fail({
-              _tag: "WorkerNotOpenError",
-              message: "Database session is not open in worker",
-            });
+            return yield* notOpenError();
           }
           return yield* session.engine.listTables();
+        });
+
+      case "ENGINE_STATS":
+        return Effect.gen(function* () {
+          if (session === null) {
+            return yield* notOpenError();
+          }
+          return yield* session.engine.stats();
+        });
+
+      case "OUTBOX_TRACK_TABLE":
+        return Effect.gen(function* () {
+          if (session === null) {
+            return yield* notOpenError();
+          }
+          if (request.tracked) {
+            session.outbox.trackTable(request.tableName);
+          } else {
+            session.outbox.untrackTable(request.tableName);
+          }
+          return { tracked: session.outbox.isTracked(request.tableName) };
+        });
+
+      case "OUTBOX_INSERT":
+        return Effect.gen(function* () {
+          if (session === null) {
+            return yield* notOpenError();
+          }
+          return yield* session.outbox.insert(
+            request.tableName,
+            request.row,
+            request.capture !== undefined
+              ? { capture: request.capture }
+              : undefined,
+          );
+        });
+
+      case "OUTBOX_UPDATE":
+        return Effect.gen(function* () {
+          if (session === null) {
+            return yield* notOpenError();
+          }
+          return yield* session.outbox.update(
+            request.tableName,
+            request.row,
+            request.capture !== undefined
+              ? { capture: request.capture }
+              : undefined,
+          );
+        });
+
+      case "OUTBOX_SOFT_DELETE":
+        return Effect.gen(function* () {
+          if (session === null) {
+            return yield* notOpenError();
+          }
+          return yield* session.outbox.softDelete(
+            request.tableName,
+            request.primaryKey,
+            request.capture !== undefined
+              ? { capture: request.capture }
+              : undefined,
+          );
         });
 
       case "OUTBOX_PENDING":
         return Effect.gen(function* () {
           if (session === null) {
-            return yield* Effect.fail({
-              _tag: "WorkerNotOpenError",
-              message: "Database session is not open in worker",
-            });
+            return yield* notOpenError();
           }
           return yield* session.outbox.listPending();
+        });
+
+      case "OUTBOX_LIST_ALL":
+        return Effect.gen(function* () {
+          if (session === null) {
+            return yield* notOpenError();
+          }
+          return yield* session.outbox.listAll();
         });
 
       case "OUTBOX_ACK":
         return Effect.gen(function* () {
           if (session === null) {
-            return yield* Effect.fail({
-              _tag: "WorkerNotOpenError",
-              message: "Database session is not open in worker",
-            });
+            return yield* notOpenError();
           }
           return yield* session.outbox.acknowledge(request.seq);
+        });
+
+      case "OUTBOX_GET_TOMBSTONE":
+        return Effect.gen(function* () {
+          if (session === null) {
+            return yield* notOpenError();
+          }
+          const found = yield* session.outbox.getTombstone(
+            request.tableName,
+            request.primaryKey,
+          );
+          return found ?? null;
+        });
+
+      case "OUTBOX_LIST_TOMBSTONES":
+        return Effect.gen(function* () {
+          if (session === null) {
+            return yield* notOpenError();
+          }
+          return yield* session.outbox.listTombstones(request.tableName);
         });
 
       case "STORAGE_SIZE":
         return Effect.gen(function* () {
           if (session === null) {
-            return yield* Effect.fail({
-              _tag: "WorkerNotOpenError",
-              message: "Database session is not open in worker",
-            });
+            return yield* notOpenError();
           }
           return yield* session.storageHandle.adapter.size();
         });
@@ -233,10 +339,7 @@ export const createWorkerMessageProcessor = (
       case "CHECKPOINT":
         return Effect.gen(function* () {
           if (session === null) {
-            return yield* Effect.fail({
-              _tag: "WorkerNotOpenError",
-              message: "Database session is not open in worker",
-            });
+            return yield* notOpenError();
           }
           return yield* session.engine.checkpoint();
         });
@@ -266,7 +369,13 @@ export const attachWorkerHandler = (
   port: WorkerPortLike,
   options: WorkerHostOptions = {},
 ): void => {
-  const processRequest = createWorkerMessageProcessor(options);
+  const processRequest = createWorkerMessageProcessor({
+    ...options,
+    onChangeEvent: (event) => {
+      options.onChangeEvent?.(event);
+      port.postMessage({ kind: "EVENT", event });
+    },
+  });
   port.addEventListener("message", (event) => {
     void processRequest(event.data).then((response) => {
       port.postMessage(response);

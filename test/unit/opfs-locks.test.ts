@@ -14,7 +14,10 @@ import {
 } from "../../src/storage/opfs";
 import { attachWorkerHandler, type WorkerPortLike } from "../../src/storage/worker";
 import { makeWorkerClient, type WorkerLike } from "../../src/storage/worker-client";
-import type { WorkerRequest, WorkerResponse } from "../../src/storage/worker-protocol";
+import type {
+  WorkerOutboundMessage,
+  WorkerRequest,
+} from "../../src/storage/worker-protocol";
 import type { SelectResult } from "../../src/query/executor";
 
 const createFakeSyncHandle = (): {
@@ -222,7 +225,7 @@ describe("OPFSStorageAdapter and WriteLock", () => {
     };
 
     const workerListeners: Array<(event: { readonly data: WorkerRequest }) => void> = [];
-    const clientListeners: Array<(event: { readonly data: WorkerResponse }) => void> = [];
+    const clientListeners: Array<(event: { readonly data: WorkerOutboundMessage }) => void> = [];
 
     const hostPort: WorkerPortLike = {
       postMessage: (message) => {
@@ -244,7 +247,7 @@ describe("OPFSStorageAdapter and WriteLock", () => {
       addEventListener: (type, listener) => {
         if (type === "message") {
           clientListeners.push(
-            listener as (event: { readonly data: WorkerResponse }) => void,
+            listener as (event: { readonly data: WorkerOutboundMessage }) => void,
           );
         }
       },

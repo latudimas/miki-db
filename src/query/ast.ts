@@ -161,6 +161,11 @@ export interface SelectStatement {
   readonly offset: number | null;
 }
 
+export interface ExplainStatement {
+  readonly kind: "EXPLAIN";
+  readonly statement: SelectStatement;
+}
+
 export type QueryStatement =
   | CreateTableStatement
   | DropTableStatement
@@ -169,4 +174,5 @@ export type QueryStatement =
   | InsertStatement
   | UpdateStatement
   | DeleteStatement
-  | SelectStatement;
+  | SelectStatement
+  | ExplainStatement;

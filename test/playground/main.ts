@@ -255,6 +255,21 @@ const renderQueryResult = (result: QueryResult, elapsedMs: number): void => {
       );
       break;
     }
+    case "EXPLAIN": {
+      const p = result.plan;
+      renderRowsTable([
+        {
+          table: p.table,
+          scan_type: p.scanType,
+          used_index: p.usedIndex ?? null,
+          order_satisfied: p.orderSatisfiedByIndex ? 1 : 0,
+          reverse: p.reverse ? 1 : 0,
+          limit_pushdown: p.limitPushdown !== null ? BigInt(p.limitPushdown) : null,
+        },
+      ]);
+      showSuccess(`Planned query on '${p.table}'`, `${p.scanType} · ${timing}`);
+      break;
+    }
   }
 };
 

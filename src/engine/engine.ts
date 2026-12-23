@@ -1,4 +1,12 @@
-import { Context, Effect, Layer, Semaphore } from "effect";
+import {
+  Context,
+  Effect,
+  Layer,
+  PubSub,
+  Semaphore,
+  Stream,
+  type Scope,
+} from "effect";
 import { encodeFrame } from "../codec/frame";
 import { encodeWalRecordFrame, type WalRecord } from "../codec/payload";
 import {
@@ -142,8 +150,54 @@ export interface EngineOptions {
   readonly autoCompaction?: AutoCompactionConfig;
 }
 
+export type TableChangeKind =
+  | "CREATE_TABLE"
+  | "DROP_TABLE"
+  | "CREATE_INDEX"
+  | "DROP_INDEX"
+  | "INSERT"
+  | "UPDATE"
+  | "DELETE";
+
+export interface TableChangeOperation {
+  readonly table: string;
+  readonly kind: TableChangeKind;
+}
+
+export interface TableChangeEvent {
+  readonly txId: bigint;
+  readonly tables: ReadonlyArray<string>;
+  readonly operations: ReadonlyArray<TableChangeOperation>;
+}
+
+export interface TableStats {
+  readonly name: string;
+  readonly rowCount: number;
+  readonly indexCount: number;
+  readonly indexes: ReadonlyArray<IndexDefinition>;
+}
+
+export interface EngineStats {
+  readonly walBytes: number;
+  readonly checkpointABytes: number;
+  readonly checkpointBBytes: number;
+  readonly activeCheckpointSlot: CheckpointSlot | null;
+  readonly lastCommittedTxId: bigint;
+  readonly tableCount: number;
+  readonly totalRows: number;
+  readonly tables: ReadonlyArray<TableStats>;
+}
+
 export interface EngineShape {
   readonly recoveryReport: RecoveryReport;
+  readonly changes: Stream.Stream<TableChangeEvent>;
+  readonly tableChanges: (tableName: string) => Stream.Stream<TableChangeEvent>;
+  readonly subscribeChanges: () => Effect.Effect<
+    PubSub.Subscription<TableChangeEvent>,
+    never,
+    Scope.Scope
+  >;
+  readonly stats: () => Effect.Effect<EngineStats, StorageError>;
   readonly checkpoint: () => Effect.Effect<CheckpointReport, StorageError>;
   readonly transaction: <A, E, R>(
     body: (tx: TransactionContext) => Effect.Effect<A, E, R>,
@@ -269,6 +323,7 @@ export const makeEngineWithOptions = (
   Effect.gen(function* () {
     const storage = yield* StorageAdapter;
     const writeSemaphore = yield* Semaphore.make(1);
+    const changePubSub = yield* PubSub.unbounded<TableChangeEvent>();
     const replayOutcome = yield* replayWalFromStorage(storage);
 
     let liveState: DatabaseState = replayOutcome.state;
@@ -276,6 +331,54 @@ export const makeEngineWithOptions = (
     let lastCommittedTxId = replayOutcome.lastCommittedTxId;
     let nextTxId = replayOutcome.report.nextTxId;
     let txsSinceCheckpoint = replayOutcome.report.committedTransactions;
+
+    const buildChangeEvent = (
+      txId: bigint,
+      entries: ReadonlyArray<StagedWalEntry>,
+    ): TableChangeEvent => {
+      const tableSet = new Set<string>();
+      const operations: Array<TableChangeOperation> = [];
+      for (const entry of entries) {
+        const rec = entry.record;
+        switch (rec.kind) {
+          case "SCHEMA":
+            tableSet.add(rec.schema.name);
+            operations.push({ table: rec.schema.name, kind: "CREATE_TABLE" });
+            break;
+          case "DROP_TABLE":
+            tableSet.add(rec.tableName);
+            operations.push({ table: rec.tableName, kind: "DROP_TABLE" });
+            break;
+          case "CREATE_INDEX":
+            tableSet.add(rec.tableName);
+            operations.push({ table: rec.tableName, kind: "CREATE_INDEX" });
+            break;
+          case "DROP_INDEX":
+            tableSet.add(rec.tableName);
+            operations.push({ table: rec.tableName, kind: "DROP_INDEX" });
+            break;
+          case "INSERT":
+            tableSet.add(rec.tableName);
+            operations.push({ table: rec.tableName, kind: "INSERT" });
+            break;
+          case "UPDATE":
+            tableSet.add(rec.tableName);
+            operations.push({ table: rec.tableName, kind: "UPDATE" });
+            break;
+          case "DELETE":
+            tableSet.add(rec.tableName);
+            operations.push({ table: rec.tableName, kind: "DELETE" });
+            break;
+          case "COMMIT":
+            break;
+        }
+      }
+      return {
+        txId,
+        tables: Array.from(tableSet),
+        operations,
+      };
+    };
 
     const runCheckpointLocked = (): Effect.Effect<
       CheckpointReport,
@@ -531,14 +634,59 @@ export const makeEngineWithOptions = (
             lastCommittedTxId = txId;
             txsSinceCheckpoint += 1;
             yield* maybeAutoCompactLocked();
+            const changeEvent = buildChangeEvent(txId, stagedWal);
+            if (changeEvent.operations.length > 0) {
+              yield* PubSub.publish(changePubSub, changeEvent);
+            }
           }
 
           return result;
         }),
       );
 
+    const changesStream = Stream.fromPubSub(changePubSub);
+
     return {
       recoveryReport: replayOutcome.report,
+      changes: changesStream,
+      tableChanges: (tableName) =>
+        Stream.filter(changesStream, (event) =>
+          event.tables.includes(tableName),
+        ),
+      subscribeChanges: () => PubSub.subscribe(changePubSub),
+      stats: () =>
+        Effect.gen(function* () {
+          const walBytes = yield* storage.size();
+          const ckptA = yield* storage.readCheckpoint("A");
+          const ckptB = yield* storage.readCheckpoint("B");
+          const tableSchemas = liveState.listTables();
+          const tables: Array<TableStats> = [];
+          let totalRows = 0;
+
+          for (const schema of tableSchemas) {
+            const store = Effect.runSync(liveState.getTable(schema.name));
+            const rowCount = store.count();
+            const indexes = store.listIndexes();
+            totalRows += rowCount;
+            tables.push({
+              name: schema.name,
+              rowCount,
+              indexCount: indexes.length,
+              indexes,
+            });
+          }
+
+          return {
+            walBytes,
+            checkpointABytes: ckptA.byteLength,
+            checkpointBBytes: ckptB.byteLength,
+            activeCheckpointSlot: activeSlot,
+            lastCommittedTxId,
+            tableCount: tables.length,
+            totalRows,
+            tables,
+          };
+        }),
       checkpoint: () => writeSemaphore.withPermit(runCheckpointLocked()),
       transaction,
       createTable: (schema, createOptions) =>

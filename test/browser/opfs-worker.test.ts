@@ -320,4 +320,79 @@ describe("OPFS Web Worker and navigator.locks browser integration", () => {
       recoveredWorker.terminate();
     }
   });
+
+  it("supports Worker Outbox capture, tombstones, EXPLAIN, stats, and reactive change events in OPFS", async () => {
+    const fileName = uniqueWalName("phase10");
+    const worker = spawnDbWorker();
+    const receivedTables: Array<ReadonlyArray<string>> = [];
+    const unsubscribe = worker.onChange((event) => {
+      receivedTables.push(event.tables);
+    });
+
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* worker.open({ fileName, trackedTables: ["orders"] });
+          yield* worker.executeSql(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, sku TEXT NOT NULL INDEX, total_cents INTEGER NOT NULL)",
+          );
+
+          yield* worker.outboxInsert("orders", {
+            id: 1n,
+            sku: "LATTE",
+            total_cents: 45000n,
+          });
+          yield* worker.outboxUpdate("orders", {
+            id: 1n,
+            sku: "LATTE",
+            total_cents: 48000n,
+          });
+          yield* worker.outboxSoftDelete("orders", 1n);
+
+          const pending = yield* worker.listPendingOutbox();
+          expect(pending.map((r) => r.op)).toEqual([
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+          ]);
+          expect(pending[2]?.tombstone).toBe(1);
+
+          const tombstone = yield* worker.getTombstone("orders", 1n);
+          expect(tombstone?.deleted).toBe(1);
+          expect(tombstone?.version).toBe(1n);
+
+          yield* worker.acknowledgeOutbox(1n);
+          expect((yield* worker.listPendingOutbox()).map((r) => r.seq)).toEqual([
+            2n,
+            3n,
+          ]);
+          expect((yield* worker.listAllOutbox())).toHaveLength(3);
+
+          const explained = yield* worker.explainSql(
+            "SELECT * FROM orders WHERE sku = ?",
+            ["LATTE"],
+          );
+          expect(explained.plan.scanType).toBe("INDEX_SCAN");
+          expect(explained.plan.usedIndex).toBe("sku");
+
+          const stats = yield* worker.stats();
+          expect(stats.walBytes).toBeGreaterThan(0);
+          expect(stats.tableCount).toBeGreaterThanOrEqual(3);
+
+          yield* Effect.sleep("30 millis");
+          expect(receivedTables.some((tables) => tables.includes("orders"))).toBe(
+            true,
+          );
+          expect(
+            receivedTables.some((tables) => tables.includes("_outbox")),
+          ).toBe(true);
+
+          yield* worker.close();
+        }),
+      );
+    } finally {
+      unsubscribe();
+      worker.terminate();
+    }
+  });
 });

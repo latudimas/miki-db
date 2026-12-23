@@ -43,6 +43,7 @@ const SQL_KEYWORDS = new Set<string>([
   "SET",
   "DELETE",
   "SELECT",
+  "EXPLAIN",
   "AS",
   "FROM",
   "WHERE",

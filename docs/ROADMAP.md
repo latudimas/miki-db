@@ -86,10 +86,10 @@ Check off tasks as they pass verification. Each phase includes a short **What Yo
 
 ## Phase 10 — Worker Outbox Parity, Reactive Queries & Diagnostics
 *What you'll learn: Exposing full transactional outbox semantics over Web Workers and streaming live query updates via Effect.*
-- [ ] **10.1** Expose tracked mutations (`trackTable`, `insert`, `update`, `softDelete` with `_outbox` and `_tombstones`) over Worker RPC (`src/storage/worker.ts`, `src/storage/worker-client.ts`)
-- [ ] **10.2** Add reactive table/query change notifications using Effect `PubSub` / `Stream` emitted atomically after transaction commit
-- [ ] **10.3** Add `EXPLAIN` query plan inspection (`scanType`, `usedIndex`, range bounds) and engine storage/table stats
-- [ ] **10.4** Write unit and browser Worker tests covering Worker outbox capture and reactive updates
+- [x] **10.1** Expose tracked mutations (`trackTable`, `insert`, `update`, `softDelete` with `_outbox` and `_tombstones`) over Worker RPC (`src/storage/worker.ts`, `src/storage/worker-client.ts`)
+- [x] **10.2** Add reactive table/query change notifications using Effect `PubSub` / `Stream` emitted atomically after transaction commit
+- [x] **10.3** Add `EXPLAIN` query plan inspection (`scanType`, `usedIndex`, range bounds) and engine storage/table stats
+- [x] **10.4** Write unit and browser Worker tests covering Worker outbox capture and reactive updates
 
 ## Phase 11 — Cross-Browser Verification, Fuzzing & Packaging
 *What you'll learn: Hardening the engine across browser engines and shipping a clean, typed ESM package.*

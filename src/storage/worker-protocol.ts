@@ -2,11 +2,17 @@ import type {
   AutoCompactionConfig,
   CheckpointReport,
 } from "../engine/compaction";
+import type { EngineStats, TableChangeEvent } from "../engine/engine";
 import type { RecoveryReport } from "../engine/replay";
-import type { OutboxRecord } from "../outbox/types";
+import type { OutboxRecord, TombstoneRecord } from "../outbox/types";
 import type { QueryStatement } from "../query/ast";
-import type { QueryResult } from "../query/executor";
-import type { SqlValue, TableSchema } from "../schema/types";
+import type { ExplainResult, QueryResult } from "../query/executor";
+import type {
+  PrimaryKeyValue,
+  RowRecord,
+  SqlValue,
+  TableSchema,
+} from "../schema/types";
 
 export interface OpenDatabaseRequest {
   readonly id: number;
@@ -32,9 +38,52 @@ export interface ExecStatementRequest {
   readonly params?: ReadonlyArray<SqlValue>;
 }
 
+export interface ExplainSqlRequest {
+  readonly id: number;
+  readonly kind: "EXPLAIN_SQL";
+  readonly sql: string;
+  readonly params?: ReadonlyArray<SqlValue>;
+}
+
 export interface ListTablesRequest {
   readonly id: number;
   readonly kind: "LIST_TABLES";
+}
+
+export interface EngineStatsRequest {
+  readonly id: number;
+  readonly kind: "ENGINE_STATS";
+}
+
+export interface OutboxTrackTableRequest {
+  readonly id: number;
+  readonly kind: "OUTBOX_TRACK_TABLE";
+  readonly tableName: string;
+  readonly tracked: boolean;
+}
+
+export interface OutboxInsertRequest {
+  readonly id: number;
+  readonly kind: "OUTBOX_INSERT";
+  readonly tableName: string;
+  readonly row: RowRecord;
+  readonly capture?: boolean;
+}
+
+export interface OutboxUpdateRequest {
+  readonly id: number;
+  readonly kind: "OUTBOX_UPDATE";
+  readonly tableName: string;
+  readonly row: RowRecord;
+  readonly capture?: boolean;
+}
+
+export interface OutboxSoftDeleteRequest {
+  readonly id: number;
+  readonly kind: "OUTBOX_SOFT_DELETE";
+  readonly tableName: string;
+  readonly primaryKey: PrimaryKeyValue;
+  readonly capture?: boolean;
 }
 
 export interface OutboxPendingRequest {
@@ -42,10 +91,28 @@ export interface OutboxPendingRequest {
   readonly kind: "OUTBOX_PENDING";
 }
 
+export interface OutboxListAllRequest {
+  readonly id: number;
+  readonly kind: "OUTBOX_LIST_ALL";
+}
+
 export interface OutboxAckRequest {
   readonly id: number;
   readonly kind: "OUTBOX_ACK";
   readonly seq: bigint;
+}
+
+export interface OutboxGetTombstoneRequest {
+  readonly id: number;
+  readonly kind: "OUTBOX_GET_TOMBSTONE";
+  readonly tableName: string;
+  readonly primaryKey: PrimaryKeyValue;
+}
+
+export interface OutboxListTombstonesRequest {
+  readonly id: number;
+  readonly kind: "OUTBOX_LIST_TOMBSTONES";
+  readonly tableName?: string;
 }
 
 export interface StorageSizeRequest {
@@ -67,9 +134,18 @@ export type WorkerRequest =
   | OpenDatabaseRequest
   | ExecSqlRequest
   | ExecStatementRequest
+  | ExplainSqlRequest
   | ListTablesRequest
+  | EngineStatsRequest
+  | OutboxTrackTableRequest
+  | OutboxInsertRequest
+  | OutboxUpdateRequest
+  | OutboxSoftDeleteRequest
   | OutboxPendingRequest
+  | OutboxListAllRequest
   | OutboxAckRequest
+  | OutboxGetTombstoneRequest
+  | OutboxListTombstonesRequest
   | StorageSizeRequest
   | CheckpointRequest
   | CloseDatabaseRequest;
@@ -82,11 +158,18 @@ export interface OpenDatabaseResponseData {
 export type WorkerResponseData =
   | OpenDatabaseResponseData
   | CheckpointReport
+  | EngineStats
+  | ExplainResult
   | QueryResult
+  | RowRecord
   | ReadonlyArray<TableSchema>
   | ReadonlyArray<OutboxRecord>
   | OutboxRecord
+  | TombstoneRecord
+  | null
+  | ReadonlyArray<TombstoneRecord>
   | number
+  | { readonly tracked: boolean }
   | { readonly closed: true };
 
 export type WorkerResponse =
@@ -101,3 +184,10 @@ export type WorkerResponse =
       readonly errorTag: string;
       readonly message: string;
     };
+
+export interface WorkerEventMessage {
+  readonly kind: "EVENT";
+  readonly event: TableChangeEvent;
+}
+
+export type WorkerOutboundMessage = WorkerResponse | WorkerEventMessage;

@@ -9,6 +9,7 @@ import type {
   DeleteStatement,
   DropIndexStatement,
   DropTableStatement,
+  ExplainStatement,
   HavingExpr,
   HavingTarget,
   InsertStatement,
@@ -81,6 +82,9 @@ class SqlParser {
           break;
         case "SELECT":
           statement = yield* this.parseSelect();
+          break;
+        case "EXPLAIN":
+          statement = yield* this.parseExplain();
           break;
         default:
           return yield* this.failAt(
@@ -449,6 +453,17 @@ class SqlParser {
       }
       yield* this.expectKind("RPAREN");
       return { fn, column };
+    });
+  }
+
+  private parseExplain(): Effect.Effect<ExplainStatement, SqlParseError> {
+    return Effect.gen({ self: this }, function* () {
+      yield* this.expectKeyword("EXPLAIN");
+      const inner = yield* this.parseSelect();
+      return {
+        kind: "EXPLAIN",
+        statement: inner,
+      };
     });
   }
 

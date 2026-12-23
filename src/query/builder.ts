@@ -16,6 +16,7 @@ import type {
   DeleteStatement,
   DropIndexStatement,
   DropTableStatement,
+  ExplainStatement,
   HavingExpr,
   HavingTarget,
   InsertStatement,
@@ -30,11 +31,13 @@ import type {
 import {
   executeStatement,
   executeStatementInTx,
+  explainStatement,
   type CreateIndexResult,
   type CreateTableResult,
   type DeleteResult,
   type DropIndexResult,
   type DropTableResult,
+  type ExplainResult,
   type InsertResult,
   type SelectResult,
   type StatementExecutionError,
@@ -878,7 +881,18 @@ export class SelectBuilder {
       (result) => result as SelectResult,
     );
   }
+
+  explain(
+    params?: ReadonlyArray<SqlValue>,
+  ): Effect.Effect<ExplainResult, StatementExecutionError, Engine> {
+    return explainStatement(this.toAst(), params);
+  }
 }
+
+export const explainSelect = (builder: SelectBuilder): ExplainStatement => ({
+  kind: "EXPLAIN",
+  statement: builder.toAst(),
+});
 
 export const createTable = (tableName: string): CreateTableBuilder =>
   new CreateTableBuilder(tableName);
