@@ -1,0 +1,235 @@
+export { crc32 } from "./codec/crc32";
+export {
+  CrcMismatchError,
+  InvalidMagicError,
+  InvalidOpTypeError,
+  PartialFrameError,
+  WAL_HEADER_BYTE_LENGTH,
+  WAL_MAGIC_VERSION,
+  WalOpType,
+  decodeFrameAt,
+  encodeFrame,
+  scanValidFrames,
+  type DecodedWalFrame,
+  type WalFrame,
+  type WalFrameError,
+  type WalOpTypeCode,
+  type WalScanResult,
+} from "./codec/frame";
+export {
+  PayloadDecodeError,
+  decodeRowPayload,
+  decodeWalRecordFrame,
+  encodeRowPayload,
+  encodeWalRecordFrame,
+  type WalRecord,
+} from "./codec/payload";
+export {
+  StorageAdapter,
+  StorageError,
+  type StorageAdapterShape,
+  type StorageOperation,
+} from "./storage/adapter";
+export {
+  makeInMemoryStorage,
+  makeInMemoryStorageLayer,
+  type InMemoryStorageHandle,
+} from "./storage/memory";
+export {
+  makeOpfsStorageFromHandle,
+  makeOpfsStorageLayer,
+  openOpfsStorage,
+  type OpfsDirectoryLike,
+  type OpfsFileHandleLike,
+  type OpfsStorageHandle,
+  type OpfsStorageOptions,
+  type SyncAccessHandleLike,
+} from "./storage/opfs";
+export {
+  InMemoryWriteLockLive,
+  LockError,
+  NavigatorWriteLockLive,
+  WriteLock,
+  makeInMemoryWriteLock,
+  makeNavigatorWriteLock,
+  type LockLease,
+  type LockMode,
+  type WebLockLike,
+  type WebLockManagerLike,
+  type WriteLockShape,
+} from "./storage/locks";
+export {
+  type CloseDatabaseRequest,
+  type ExecSqlRequest,
+  type ExecStatementRequest,
+  type ListTablesRequest,
+  type OpenDatabaseRequest,
+  type OpenDatabaseResponseData,
+  type OutboxAckRequest,
+  type OutboxPendingRequest,
+  type StorageSizeRequest,
+  type WorkerRequest,
+  type WorkerResponse,
+  type WorkerResponseData,
+} from "./storage/worker-protocol";
+export {
+  attachWorkerHandler,
+  createWorkerMessageProcessor,
+  type WorkerHostOptions,
+  type WorkerPortLike,
+} from "./storage/worker";
+export {
+  WorkerClientError,
+  makeWorkerClient,
+  type OpenWorkerDatabaseOptions,
+  type WorkerDatabaseClient,
+  type WorkerLike,
+} from "./storage/worker-client";
+export {
+  INT64_MAX,
+  INT64_MIN,
+  booleanToSql,
+  cloneRow,
+  cloneSqlValue,
+  cloneTableSchema,
+  encodeTypedIndexKey,
+  sqlToBoolean,
+  type ColumnDefinition,
+  type ColumnType,
+  type PrimaryKeyValue,
+  type RowRecord,
+  type SqlBoolean,
+  type SqlValue,
+  type TableSchema,
+} from "./schema/types";
+export {
+  SchemaError,
+  integerFromSafeNumber,
+  validateColumnValue,
+  validatePrimaryKeyValue,
+  validateRow,
+  validateTableSchema,
+} from "./schema/validator";
+export {
+  SchemaService,
+  SchemaServiceLive,
+  type SchemaServiceShape,
+} from "./schema/service";
+export {
+  DuplicatePrimaryKeyError,
+  IndexNotFoundError,
+  RowNotFoundError,
+  TableAlreadyExistsError,
+  TableNotFoundError,
+  TransactionRolledBackError,
+  type EngineError,
+  type EngineRecoveryError,
+} from "./engine/errors";
+export { TableStore } from "./engine/table-store";
+export { DatabaseState } from "./engine/database-state";
+export {
+  replayWalFromStorage,
+  type RecoveryReport,
+  type WalReplayOutcome,
+} from "./engine/replay";
+export {
+  Engine,
+  EngineLive,
+  makeEngine,
+  type EngineShape,
+  type TransactionContext,
+} from "./engine/engine";
+export {
+  type ColumnAssignment,
+  type ComparisonOperator,
+  type CreateTableStatement,
+  type DeleteStatement,
+  type InsertStatement,
+  type LogicalOperator,
+  type OrderByClause,
+  type OrderDirection,
+  type QueryStatement,
+  type SelectStatement,
+  type SqlLiteral,
+  type UpdateStatement,
+  type WhereExpr,
+} from "./query/ast";
+export {
+  QueryExecutionError,
+  SqlLexError,
+  SqlParseError,
+} from "./query/errors";
+export {
+  tokenizeSql,
+  type SqlToken,
+  type TokenKind,
+} from "./query/lexer";
+export { parseSql } from "./query/parser";
+export {
+  executeSql,
+  executeSqlInTx,
+  executeStatement,
+  executeStatementInTx,
+  type CreateTableResult,
+  type DeleteResult,
+  type InsertResult,
+  type QueryResult,
+  type SelectResult,
+  type SqlExecutionError,
+  type StatementExecutionError,
+  type UpdateResult,
+} from "./query/executor";
+export {
+  CreateTableBuilder,
+  DeleteBuilder,
+  InsertBuilder,
+  SelectBuilder,
+  UpdateBuilder,
+  and,
+  blobLit,
+  boolLit,
+  createTable,
+  deleteFrom,
+  eq,
+  gt,
+  gte,
+  insertInto,
+  intLit,
+  isNotNull,
+  isNull,
+  lit,
+  lt,
+  lte,
+  neq,
+  nullLit,
+  or,
+  realLit,
+  selectFrom,
+  textLit,
+  updateTable,
+  type ColumnBuilderOptions,
+  type LiteralInput,
+} from "./query/builder";
+export { OutboxRecordNotFoundError } from "./outbox/errors";
+export {
+  OUTBOX_TABLE_NAME,
+  OUTBOX_TABLE_SCHEMA,
+  TOMBSTONES_TABLE_NAME,
+  TOMBSTONES_TABLE_SCHEMA,
+  type OutboxOperation,
+  type OutboxRecord,
+  type TombstoneRecord,
+} from "./outbox/types";
+export {
+  Outbox,
+  OutboxLive,
+  makeOutbox,
+  makeOutboxLayer,
+  type CaptureOptions,
+  type CreateTrackedTableOptions,
+  type OutboxInitError,
+  type OutboxOptions,
+  type OutboxReadError,
+  type OutboxShape,
+  type OutboxTransactionContext,
+} from "./outbox/outbox";
