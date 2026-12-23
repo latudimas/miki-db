@@ -1,3 +1,7 @@
+import type {
+  AutoCompactionConfig,
+  CheckpointReport,
+} from "../engine/compaction";
 import type { RecoveryReport } from "../engine/replay";
 import type { OutboxRecord } from "../outbox/types";
 import type { QueryStatement } from "../query/ast";
@@ -11,6 +15,7 @@ export interface OpenDatabaseRequest {
   readonly directoryPath?: ReadonlyArray<string>;
   readonly lockName?: string;
   readonly trackedTables?: ReadonlyArray<string>;
+  readonly autoCompaction?: AutoCompactionConfig;
 }
 
 export interface ExecSqlRequest {
@@ -46,6 +51,11 @@ export interface StorageSizeRequest {
   readonly kind: "STORAGE_SIZE";
 }
 
+export interface CheckpointRequest {
+  readonly id: number;
+  readonly kind: "CHECKPOINT";
+}
+
 export interface CloseDatabaseRequest {
   readonly id: number;
   readonly kind: "CLOSE";
@@ -59,6 +69,7 @@ export type WorkerRequest =
   | OutboxPendingRequest
   | OutboxAckRequest
   | StorageSizeRequest
+  | CheckpointRequest
   | CloseDatabaseRequest;
 
 export interface OpenDatabaseResponseData {
@@ -68,6 +79,7 @@ export interface OpenDatabaseResponseData {
 
 export type WorkerResponseData =
   | OpenDatabaseResponseData
+  | CheckpointReport
   | QueryResult
   | ReadonlyArray<TableSchema>
   | ReadonlyArray<OutboxRecord>

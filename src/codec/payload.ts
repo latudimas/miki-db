@@ -569,5 +569,12 @@ export const decodeWalRecordFrame = (
           indexName,
         };
       }
+      case WalOpType.Snapshot: {
+        return yield* Effect.fail(
+          new PayloadDecodeError({
+            message: "SNAPSHOT frames must be decoded with decodeSnapshotFrame",
+          }),
+        );
+      }
     }
   });

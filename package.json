@@ -14,7 +14,7 @@
     "test:browser": "vitest run --project browser",
     "bench": "vitest run --project bench",
     "playground": "vite --open /test/playground/",
-    "quint:check": "quint typecheck specs/wal.qnt && quint typecheck specs/tx.qnt && quint typecheck specs/outbox.qnt && quint typecheck specs/btree.qnt"
+    "quint:check": "quint typecheck specs/wal.qnt && quint typecheck specs/tx.qnt && quint typecheck specs/outbox.qnt && quint typecheck specs/btree.qnt && quint typecheck specs/compaction.qnt"
   },
   "dependencies": {
     "effect": "4.2.1"

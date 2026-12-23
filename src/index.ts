@@ -25,8 +25,15 @@ export {
   type WalRecord,
 } from "./codec/payload";
 export {
+  decodeSnapshotFrame,
+  encodeSnapshotFrame,
+  type DatabaseSnapshot,
+  type SnapshotTableEntry,
+} from "./codec/snapshot";
+export {
   StorageAdapter,
   StorageError,
+  type CheckpointSlot,
   type StorageAdapterShape,
   type StorageOperation,
 } from "./storage/adapter";
@@ -34,11 +41,14 @@ export {
   makeInMemoryStorage,
   makeInMemoryStorageLayer,
   type InMemoryStorageHandle,
+  type InitialCheckpointSlots,
 } from "./storage/memory";
 export {
+  checkpointFileNameForSlot,
   makeOpfsStorageFromHandle,
   makeOpfsStorageLayer,
   openOpfsStorage,
+  type OpfsCheckpointHandles,
   type OpfsDirectoryLike,
   type OpfsFileHandleLike,
   type OpfsStorageHandle,
@@ -59,6 +69,7 @@ export {
   type WriteLockShape,
 } from "./storage/locks";
 export {
+  type CheckpointRequest,
   type CloseDatabaseRequest,
   type ExecSqlRequest,
   type ExecStatementRequest,
@@ -145,6 +156,16 @@ export {
 export { TableStore } from "./engine/table-store";
 export { DatabaseState } from "./engine/database-state";
 export {
+  buildSnapshotFromState,
+  chooseInactiveSlot,
+  executeCheckpoint,
+  pickBestCheckpointSlot,
+  restoreStateFromSnapshot,
+  type AutoCompactionConfig,
+  type CheckpointReport,
+  type SelectedCheckpoint,
+} from "./engine/compaction";
+export {
   replayWalFromStorage,
   type RecoveryReport,
   type WalReplayOutcome,
@@ -153,6 +174,9 @@ export {
   Engine,
   EngineLive,
   makeEngine,
+  makeEngineLayer,
+  makeEngineWithOptions,
+  type EngineOptions,
   type EngineShape,
   type TransactionContext,
 } from "./engine/engine";

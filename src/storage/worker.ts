@@ -1,5 +1,9 @@
 import { Cause, Effect, Exit, Layer } from "effect";
-import { Engine, makeEngine, type EngineShape } from "../engine/engine";
+import {
+  Engine,
+  makeEngineWithOptions,
+  type EngineShape,
+} from "../engine/engine";
 import { makeOutbox, type OutboxShape } from "../outbox/outbox";
 import { executeSql, executeStatement } from "../query/executor";
 import { StorageAdapter } from "./adapter";
@@ -113,7 +117,11 @@ export const createWorkerMessageProcessor = (
           );
 
           const initialized = yield* Effect.gen(function* () {
-            const engine = yield* makeEngine;
+            const engine = yield* makeEngineWithOptions({
+              ...(request.autoCompaction !== undefined
+                ? { autoCompaction: request.autoCompaction }
+                : {}),
+            });
             const engineLayer = Layer.succeed(Engine, engine);
             const outbox = yield* makeOutbox({
               ...(request.trackedTables !== undefined
@@ -219,6 +227,17 @@ export const createWorkerMessageProcessor = (
             });
           }
           return yield* session.storageHandle.adapter.size();
+        });
+
+      case "CHECKPOINT":
+        return Effect.gen(function* () {
+          if (session === null) {
+            return yield* Effect.fail({
+              _tag: "WorkerNotOpenError",
+              message: "Database session is not open in worker",
+            });
+          }
+          return yield* session.engine.checkpoint();
         });
     }
   };

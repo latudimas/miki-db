@@ -12,6 +12,7 @@ export const WalOpType = {
   Schema: 0x05,
   CreateIndex: 0x06,
   DropIndex: 0x07,
+  Snapshot: 0x08,
 } as const;
 
 export type WalOpTypeCode = (typeof WalOpType)[keyof typeof WalOpType];
@@ -69,7 +70,8 @@ const isValidOpType = (value: number): value is WalOpTypeCode =>
   value === WalOpType.Commit ||
   value === WalOpType.Schema ||
   value === WalOpType.CreateIndex ||
-  value === WalOpType.DropIndex;
+  value === WalOpType.DropIndex ||
+  value === WalOpType.Snapshot;
 
 export const encodeFrame = (frame: WalFrame): Uint8Array => {
   const payloadLength = frame.payload.byteLength;

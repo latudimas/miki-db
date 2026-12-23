@@ -11,11 +11,20 @@ import {
   type TableSchema,
 } from "../schema/types";
 import type { SchemaError } from "../schema/validator";
-import { StorageAdapter, type StorageError } from "../storage/adapter";
+import {
+  StorageAdapter,
+  type CheckpointSlot,
+  type StorageError,
+} from "../storage/adapter";
 import type {
   IndexRangeQuery,
   PrimaryKeyRangeQuery,
 } from "./btree-table-store";
+import {
+  executeCheckpoint,
+  type AutoCompactionConfig,
+  type CheckpointReport,
+} from "./compaction";
 import type { DatabaseState } from "./database-state";
 import {
   TransactionRolledBackError,
@@ -116,8 +125,13 @@ export interface TransactionContext {
   ) => Effect.Effect<never, TransactionRolledBackError>;
 }
 
+export interface EngineOptions {
+  readonly autoCompaction?: AutoCompactionConfig;
+}
+
 export interface EngineShape {
   readonly recoveryReport: RecoveryReport;
+  readonly checkpoint: () => Effect.Effect<CheckpointReport, StorageError>;
   readonly transaction: <A, E, R>(
     body: (tx: TransactionContext) => Effect.Effect<A, E, R>,
   ) => Effect.Effect<A, E | StorageError, R>;
@@ -231,260 +245,317 @@ const encodeBatchBytes = (entries: ReadonlyArray<StagedWalEntry>): Uint8Array =>
   return output;
 };
 
+export const makeEngineWithOptions = (
+  options: EngineOptions = {},
+): Effect.Effect<EngineShape, EngineRecoveryError, StorageAdapter> =>
+  Effect.gen(function* () {
+    const storage = yield* StorageAdapter;
+    const writeSemaphore = yield* Semaphore.make(1);
+    const replayOutcome = yield* replayWalFromStorage(storage);
+
+    let liveState: DatabaseState = replayOutcome.state;
+    let activeSlot: CheckpointSlot | null = replayOutcome.activeSlot;
+    let lastCommittedTxId = replayOutcome.lastCommittedTxId;
+    let nextTxId = replayOutcome.report.nextTxId;
+    let txsSinceCheckpoint = replayOutcome.report.committedTransactions;
+
+    const runCheckpointLocked = (): Effect.Effect<
+      CheckpointReport,
+      StorageError
+    > =>
+      Effect.gen(function* () {
+        const report = yield* executeCheckpoint(
+          storage,
+          liveState,
+          activeSlot,
+          lastCommittedTxId,
+        );
+        activeSlot = report.slot;
+        txsSinceCheckpoint = 0;
+        return report;
+      });
+
+    const maybeAutoCompactLocked = (): Effect.Effect<void, StorageError> =>
+      Effect.gen(function* () {
+        const config = options.autoCompaction;
+        if (config === undefined) {
+          return;
+        }
+        const txHit =
+          config.transactionsThreshold !== undefined &&
+          config.transactionsThreshold > 0 &&
+          txsSinceCheckpoint >= config.transactionsThreshold;
+        const walSize =
+          config.walSizeThresholdBytes !== undefined &&
+          config.walSizeThresholdBytes > 0
+            ? yield* storage.size()
+            : 0;
+        const sizeHit =
+          config.walSizeThresholdBytes !== undefined &&
+          config.walSizeThresholdBytes > 0 &&
+          walSize >= config.walSizeThresholdBytes;
+        if (txHit || sizeHit) {
+          yield* runCheckpointLocked();
+        }
+      });
+
+    const transaction = <A, E, R>(
+      body: (tx: TransactionContext) => Effect.Effect<A, E, R>,
+    ): Effect.Effect<A, E | StorageError, R> =>
+      writeSemaphore.withPermit(
+        Effect.gen(function* () {
+          const txId = nextTxId;
+          nextTxId += 1n;
+
+          const stagedState = liveState.clone();
+          const stagedWal: Array<StagedWalEntry> = [];
+
+          const txContext: TransactionContext = {
+            txId,
+            createTable: (schema) =>
+              Effect.gen(function* () {
+                const store = yield* stagedState.createTable(schema);
+                const validatedSchema = cloneTableSchema(store.schema);
+                stagedWal.push({
+                  record: {
+                    kind: "SCHEMA",
+                    txId,
+                    schema: validatedSchema,
+                  },
+                });
+                return validatedSchema;
+              }),
+
+            createIndex: (tableName, definition) =>
+              Effect.gen(function* () {
+                const table = yield* stagedState.getTable(tableName);
+                const created = yield* table.createIndex(definition);
+                const cloned = cloneIndexDefinition(created);
+                stagedWal.push({
+                  record: {
+                    kind: "CREATE_INDEX",
+                    txId,
+                    tableName,
+                    index: cloned,
+                  },
+                });
+                return cloned;
+              }),
+
+            dropIndex: (indexName, tableName) =>
+              Effect.gen(function* () {
+                const table =
+                  tableName !== undefined
+                    ? yield* stagedState.getTable(tableName)
+                    : yield* stagedState.findTableByIndexName(indexName);
+                yield* table.dropIndex(indexName);
+                stagedWal.push({
+                  record: {
+                    kind: "DROP_INDEX",
+                    txId,
+                    tableName: table.schema.name,
+                    indexName,
+                  },
+                });
+              }),
+
+            insert: (tableName, row) =>
+              Effect.gen(function* () {
+                const table = yield* stagedState.getTable(tableName);
+                const inserted = yield* table.insert(row);
+                stagedWal.push({
+                  record: {
+                    kind: "INSERT",
+                    txId,
+                    tableName,
+                    row: inserted,
+                  },
+                  schema: table.schema,
+                });
+                return inserted;
+              }),
+
+            update: (tableName, row) =>
+              Effect.gen(function* () {
+                const table = yield* stagedState.getTable(tableName);
+                const updated = yield* table.update(row);
+                stagedWal.push({
+                  record: {
+                    kind: "UPDATE",
+                    txId,
+                    tableName,
+                    row: updated,
+                  },
+                  schema: table.schema,
+                });
+                return updated;
+              }),
+
+            delete: (tableName, primaryKey) =>
+              Effect.gen(function* () {
+                const table = yield* stagedState.getTable(tableName);
+                const deleted = yield* table.delete(primaryKey);
+                stagedWal.push({
+                  record: {
+                    kind: "DELETE",
+                    txId,
+                    tableName,
+                    primaryKey,
+                  },
+                });
+                return deleted;
+              }),
+
+            getByPrimaryKey: (tableName, primaryKey) =>
+              Effect.gen(function* () {
+                const table = yield* stagedState.getTable(tableName);
+                return yield* table.getByPrimaryKey(primaryKey);
+              }),
+
+            findByIndex: (tableName, columnName, value) =>
+              Effect.gen(function* () {
+                const table = yield* stagedState.getTable(tableName);
+                return yield* table.findByIndex(columnName, value);
+              }),
+
+            scanIndexRange: (tableName, indexName, query) =>
+              Effect.gen(function* () {
+                const table = yield* stagedState.getTable(tableName);
+                return yield* table.scanIndexRange(indexName, query);
+              }),
+
+            scanPrimaryKeyRange: (tableName, query) =>
+              Effect.gen(function* () {
+                const table = yield* stagedState.getTable(tableName);
+                return yield* table.scanPrimaryKeyRange(query);
+              }),
+
+            listIndexes: (tableName) =>
+              Effect.gen(function* () {
+                const table = yield* stagedState.getTable(tableName);
+                return table.listIndexes();
+              }),
+
+            scanAll: (tableName) =>
+              Effect.gen(function* () {
+                const table = yield* stagedState.getTable(tableName);
+                return table.scanAll();
+              }),
+
+            getTableSchema: (tableName) =>
+              Effect.gen(function* () {
+                const table = yield* stagedState.getTable(tableName);
+                return cloneTableSchema(table.schema);
+              }),
+
+            rollback: (reason) =>
+              Effect.fail(
+                new TransactionRolledBackError({
+                  txId,
+                  ...(reason !== undefined ? { reason } : {}),
+                }),
+              ),
+          };
+
+          const result = yield* body(txContext);
+
+          if (stagedWal.length > 0) {
+            const preTxSize = yield* storage.size();
+            const walEntries: ReadonlyArray<StagedWalEntry> = [
+              ...stagedWal,
+              {
+                record: {
+                  kind: "COMMIT",
+                  txId,
+                },
+              },
+            ];
+            const batchBytes = encodeBatchBytes(walEntries);
+
+            yield* storage.append(batchBytes).pipe(
+              Effect.andThen(storage.flush()),
+              Effect.catch((storageError) =>
+                Effect.ignore(storage.truncate(preTxSize)).pipe(
+                  Effect.andThen(Effect.fail(storageError)),
+                ),
+              ),
+            );
+
+            liveState = stagedState;
+            lastCommittedTxId = txId;
+            txsSinceCheckpoint += 1;
+            yield* maybeAutoCompactLocked();
+          }
+
+          return result;
+        }),
+      );
+
+    return {
+      recoveryReport: replayOutcome.report,
+      checkpoint: () => writeSemaphore.withPermit(runCheckpointLocked()),
+      transaction,
+      createTable: (schema) => transaction((tx) => tx.createTable(schema)),
+      createIndex: (tableName, definition) =>
+        transaction((tx) => tx.createIndex(tableName, definition)),
+      dropIndex: (indexName, tableName) =>
+        transaction((tx) => tx.dropIndex(indexName, tableName)),
+      insert: (tableName, row) => transaction((tx) => tx.insert(tableName, row)),
+      update: (tableName, row) => transaction((tx) => tx.update(tableName, row)),
+      delete: (tableName, primaryKey) =>
+        transaction((tx) => tx.delete(tableName, primaryKey)),
+      getByPrimaryKey: (tableName, primaryKey) =>
+        Effect.gen(function* () {
+          const table = yield* liveState.getTable(tableName);
+          return yield* table.getByPrimaryKey(primaryKey);
+        }),
+      findByIndex: (tableName, columnName, value) =>
+        Effect.gen(function* () {
+          const table = yield* liveState.getTable(tableName);
+          return yield* table.findByIndex(columnName, value);
+        }),
+      scanIndexRange: (tableName, indexName, query) =>
+        Effect.gen(function* () {
+          const table = yield* liveState.getTable(tableName);
+          return yield* table.scanIndexRange(indexName, query);
+        }),
+      scanPrimaryKeyRange: (tableName, query) =>
+        Effect.gen(function* () {
+          const table = yield* liveState.getTable(tableName);
+          return yield* table.scanPrimaryKeyRange(query);
+        }),
+      listIndexes: (tableName) =>
+        Effect.gen(function* () {
+          const table = yield* liveState.getTable(tableName);
+          return table.listIndexes();
+        }),
+      scanAll: (tableName) =>
+        Effect.gen(function* () {
+          const table = yield* liveState.getTable(tableName);
+          return table.scanAll();
+        }),
+      getTableSchema: (tableName) =>
+        Effect.gen(function* () {
+          const table = yield* liveState.getTable(tableName);
+          return cloneTableSchema(table.schema);
+        }),
+      listTables: () => Effect.sync(() => liveState.listTables()),
+    };
+  });
+
 export const makeEngine: Effect.Effect<
   EngineShape,
   EngineRecoveryError,
   StorageAdapter
-> = Effect.gen(function* () {
-  const storage = yield* StorageAdapter;
-  const writeSemaphore = yield* Semaphore.make(1);
-  const replayOutcome = yield* replayWalFromStorage(storage);
+> = makeEngineWithOptions();
 
-  let liveState: DatabaseState = replayOutcome.state;
-  let nextTxId = replayOutcome.report.nextTxId;
-
-  const transaction = <A, E, R>(
-    body: (tx: TransactionContext) => Effect.Effect<A, E, R>,
-  ): Effect.Effect<A, E | StorageError, R> =>
-    writeSemaphore.withPermit(
-      Effect.gen(function* () {
-        const txId = nextTxId;
-        nextTxId += 1n;
-
-        const stagedState = liveState.clone();
-        const stagedWal: Array<StagedWalEntry> = [];
-
-        const txContext: TransactionContext = {
-          txId,
-          createTable: (schema) =>
-            Effect.gen(function* () {
-              const store = yield* stagedState.createTable(schema);
-              const validatedSchema = cloneTableSchema(store.schema);
-              stagedWal.push({
-                record: {
-                  kind: "SCHEMA",
-                  txId,
-                  schema: validatedSchema,
-                },
-              });
-              return validatedSchema;
-            }),
-
-          createIndex: (tableName, definition) =>
-            Effect.gen(function* () {
-              const table = yield* stagedState.getTable(tableName);
-              const created = yield* table.createIndex(definition);
-              const cloned = cloneIndexDefinition(created);
-              stagedWal.push({
-                record: {
-                  kind: "CREATE_INDEX",
-                  txId,
-                  tableName,
-                  index: cloned,
-                },
-              });
-              return cloned;
-            }),
-
-          dropIndex: (indexName, tableName) =>
-            Effect.gen(function* () {
-              const table =
-                tableName !== undefined
-                  ? yield* stagedState.getTable(tableName)
-                  : yield* stagedState.findTableByIndexName(indexName);
-              yield* table.dropIndex(indexName);
-              stagedWal.push({
-                record: {
-                  kind: "DROP_INDEX",
-                  txId,
-                  tableName: table.schema.name,
-                  indexName,
-                },
-              });
-            }),
-
-          insert: (tableName, row) =>
-            Effect.gen(function* () {
-              const table = yield* stagedState.getTable(tableName);
-              const inserted = yield* table.insert(row);
-              stagedWal.push({
-                record: {
-                  kind: "INSERT",
-                  txId,
-                  tableName,
-                  row: inserted,
-                },
-                schema: table.schema,
-              });
-              return inserted;
-            }),
-
-          update: (tableName, row) =>
-            Effect.gen(function* () {
-              const table = yield* stagedState.getTable(tableName);
-              const updated = yield* table.update(row);
-              stagedWal.push({
-                record: {
-                  kind: "UPDATE",
-                  txId,
-                  tableName,
-                  row: updated,
-                },
-                schema: table.schema,
-              });
-              return updated;
-            }),
-
-          delete: (tableName, primaryKey) =>
-            Effect.gen(function* () {
-              const table = yield* stagedState.getTable(tableName);
-              const deleted = yield* table.delete(primaryKey);
-              stagedWal.push({
-                record: {
-                  kind: "DELETE",
-                  txId,
-                  tableName,
-                  primaryKey,
-                },
-              });
-              return deleted;
-            }),
-
-          getByPrimaryKey: (tableName, primaryKey) =>
-            Effect.gen(function* () {
-              const table = yield* stagedState.getTable(tableName);
-              return yield* table.getByPrimaryKey(primaryKey);
-            }),
-
-          findByIndex: (tableName, columnName, value) =>
-            Effect.gen(function* () {
-              const table = yield* stagedState.getTable(tableName);
-              return yield* table.findByIndex(columnName, value);
-            }),
-
-          scanIndexRange: (tableName, indexName, query) =>
-            Effect.gen(function* () {
-              const table = yield* stagedState.getTable(tableName);
-              return yield* table.scanIndexRange(indexName, query);
-            }),
-
-          scanPrimaryKeyRange: (tableName, query) =>
-            Effect.gen(function* () {
-              const table = yield* stagedState.getTable(tableName);
-              return yield* table.scanPrimaryKeyRange(query);
-            }),
-
-          listIndexes: (tableName) =>
-            Effect.gen(function* () {
-              const table = yield* stagedState.getTable(tableName);
-              return table.listIndexes();
-            }),
-
-          scanAll: (tableName) =>
-            Effect.gen(function* () {
-              const table = yield* stagedState.getTable(tableName);
-              return table.scanAll();
-            }),
-
-          getTableSchema: (tableName) =>
-            Effect.gen(function* () {
-              const table = yield* stagedState.getTable(tableName);
-              return cloneTableSchema(table.schema);
-            }),
-
-          rollback: (reason) =>
-            Effect.fail(
-              new TransactionRolledBackError({
-                txId,
-                ...(reason !== undefined ? { reason } : {}),
-              }),
-            ),
-        };
-
-        const result = yield* body(txContext);
-
-        if (stagedWal.length > 0) {
-          const preTxSize = yield* storage.size();
-          const walEntries: ReadonlyArray<StagedWalEntry> = [
-            ...stagedWal,
-            {
-              record: {
-                kind: "COMMIT",
-                txId,
-              },
-            },
-          ];
-          const batchBytes = encodeBatchBytes(walEntries);
-
-          yield* storage.append(batchBytes).pipe(
-            Effect.andThen(storage.flush()),
-            Effect.catch((storageError) =>
-              Effect.ignore(storage.truncate(preTxSize)).pipe(
-                Effect.andThen(Effect.fail(storageError)),
-              ),
-            ),
-          );
-
-          liveState = stagedState;
-        }
-
-        return result;
-      }),
-    );
-
-  return {
-    recoveryReport: replayOutcome.report,
-    transaction,
-    createTable: (schema) => transaction((tx) => tx.createTable(schema)),
-    createIndex: (tableName, definition) =>
-      transaction((tx) => tx.createIndex(tableName, definition)),
-    dropIndex: (indexName, tableName) =>
-      transaction((tx) => tx.dropIndex(indexName, tableName)),
-    insert: (tableName, row) => transaction((tx) => tx.insert(tableName, row)),
-    update: (tableName, row) => transaction((tx) => tx.update(tableName, row)),
-    delete: (tableName, primaryKey) =>
-      transaction((tx) => tx.delete(tableName, primaryKey)),
-    getByPrimaryKey: (tableName, primaryKey) =>
-      Effect.gen(function* () {
-        const table = yield* liveState.getTable(tableName);
-        return yield* table.getByPrimaryKey(primaryKey);
-      }),
-    findByIndex: (tableName, columnName, value) =>
-      Effect.gen(function* () {
-        const table = yield* liveState.getTable(tableName);
-        return yield* table.findByIndex(columnName, value);
-      }),
-    scanIndexRange: (tableName, indexName, query) =>
-      Effect.gen(function* () {
-        const table = yield* liveState.getTable(tableName);
-        return yield* table.scanIndexRange(indexName, query);
-      }),
-    scanPrimaryKeyRange: (tableName, query) =>
-      Effect.gen(function* () {
-        const table = yield* liveState.getTable(tableName);
-        return yield* table.scanPrimaryKeyRange(query);
-      }),
-    listIndexes: (tableName) =>
-      Effect.gen(function* () {
-        const table = yield* liveState.getTable(tableName);
-        return table.listIndexes();
-      }),
-    scanAll: (tableName) =>
-      Effect.gen(function* () {
-        const table = yield* liveState.getTable(tableName);
-        return table.scanAll();
-      }),
-    getTableSchema: (tableName) =>
-      Effect.gen(function* () {
-        const table = yield* liveState.getTable(tableName);
-        return cloneTableSchema(table.schema);
-      }),
-    listTables: () => Effect.sync(() => liveState.listTables()),
-  };
-});
+export const makeEngineLayer = (
+  options?: EngineOptions,
+): Layer.Layer<Engine, EngineRecoveryError, StorageAdapter> =>
+  Layer.effect(Engine, makeEngineWithOptions(options));
 
 export const EngineLive: Layer.Layer<
   Engine,
   EngineRecoveryError,
   StorageAdapter
-> = Layer.effect(Engine, makeEngine);
+> = makeEngineLayer();

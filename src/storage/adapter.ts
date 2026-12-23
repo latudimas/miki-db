@@ -1,6 +1,15 @@
 import { Context, Data, type Effect } from "effect";
 
-export type StorageOperation = "read" | "append" | "flush" | "truncate" | "size";
+export type CheckpointSlot = "A" | "B";
+
+export type StorageOperation =
+  | "read"
+  | "append"
+  | "flush"
+  | "truncate"
+  | "size"
+  | "readCheckpoint"
+  | "writeCheckpoint";
 
 export class StorageError extends Data.TaggedError("StorageError")<{
   readonly operation: StorageOperation;
@@ -17,6 +26,13 @@ export interface StorageAdapterShape {
   readonly flush: () => Effect.Effect<void, StorageError>;
   readonly truncate: (length: number) => Effect.Effect<void, StorageError>;
   readonly size: () => Effect.Effect<number, StorageError>;
+  readonly readCheckpoint: (
+    slot: CheckpointSlot,
+  ) => Effect.Effect<Uint8Array, StorageError>;
+  readonly writeCheckpoint: (
+    slot: CheckpointSlot,
+    data: Uint8Array,
+  ) => Effect.Effect<void, StorageError>;
 }
 
 export class StorageAdapter extends Context.Service<

@@ -252,4 +252,72 @@ describe("OPFS Web Worker and navigator.locks browser integration", () => {
       workerB.terminate();
     }
   });
+
+  it("checkpoints WAL in real OPFS and survives corrupted inactive checkpoint slot", async () => {
+    const fileName = uniqueWalName("ckpt");
+
+    const firstWorker = spawnDbWorker();
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* firstWorker.open({ fileName });
+          yield* firstWorker.executeSql(
+            "CREATE TABLE counters (id INTEGER PRIMARY KEY, total INTEGER NOT NULL)",
+          );
+          yield* firstWorker.executeSql(
+            "INSERT INTO counters (id, total) VALUES (1, 0)",
+          );
+          for (let i = 1; i <= 15; i += 1) {
+            yield* firstWorker.executeSql(
+              `UPDATE counters SET total = ${i} WHERE id = 1`,
+            );
+          }
+
+          const report = yield* firstWorker.checkpoint();
+          expect(report.slot).toBe("A");
+          expect(report.walBytesBefore).toBeGreaterThan(report.snapshotBytes);
+          expect(report.walBytesAfter).toBe(0);
+          expect(yield* firstWorker.storageSize()).toBe(0);
+
+          yield* firstWorker.executeSql(
+            "INSERT INTO counters (id, total) VALUES (2, 99)",
+          );
+          yield* firstWorker.close();
+        }),
+      );
+    } finally {
+      firstWorker.terminate();
+    }
+
+    await appendCorruptBytesViaOpfsWorker(
+      `${fileName}.ckpt-b`,
+      new Uint8Array([0x4d, 0x4b, 0x00, 0x01, 0x00, 0x00, 0x00, 0xff, 0xde]),
+    );
+
+    const recoveredWorker = spawnDbWorker();
+    try {
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const opened = yield* recoveredWorker.open({ fileName });
+          expect(opened.recoveryReport.recoveredFromSlot).toBe("A");
+          expect(opened.recoveryReport.committedTransactions).toBe(1);
+
+          const rows = (yield* recoveredWorker.executeSql(
+            "SELECT * FROM counters ORDER BY id ASC",
+          )) as SelectResult;
+          expect(rows.rows).toEqual([
+            { id: 1n, total: 15n },
+            { id: 2n, total: 99n },
+          ]);
+
+          const secondReport = yield* recoveredWorker.checkpoint();
+          expect(secondReport.slot).toBe("B");
+          expect(secondReport.walBytesAfter).toBe(0);
+          yield* recoveredWorker.close();
+        }),
+      );
+    } finally {
+      recoveredWorker.terminate();
+    }
+  });
 });

@@ -71,10 +71,10 @@ Check off tasks as they pass verification. Each phase includes a short **What Yo
 
 ## Phase 8 — WAL Compaction & Checkpointing
 *What you'll learn: Keeping append-only logs bounded and startup replay fast while preserving crash safety during compaction.*
-- [ ] **8.1** Write Quint spec (`specs/compaction.qnt`) verifying zero data loss across crashes before, during, or after snapshot + WAL rotation
-- [ ] **8.2** Implement binary checkpoint snapshot codec (`src/codec/snapshot.ts`) for schemas, live rows, and system tables (`_outbox`, `_tombstones`)
-- [ ] **8.3** Implement atomic `checkpoint()` and WAL truncation/rotation (`src/engine/compaction.ts`) with optional auto-compaction threshold
-- [ ] **8.4** Write unit and OPFS browser tests simulating crashes mid-checkpoint and verifying recovery completeness
+- [x] **8.1** Write Quint spec (`specs/compaction.qnt`) verifying zero data loss across crashes before, during, or after snapshot + WAL rotation
+- [x] **8.2** Implement binary checkpoint snapshot codec (`src/codec/snapshot.ts`) for schemas, live rows, and system tables (`_outbox`, `_tombstones`)
+- [x] **8.3** Implement atomic `checkpoint()` and WAL truncation/rotation (`src/engine/compaction.ts`) with optional auto-compaction threshold
+- [x] **8.4** Write unit and OPFS browser tests simulating crashes mid-checkpoint and verifying recovery completeness
 
 ## Phase 9 — SQL Completeness & Query Planner Upgrades
 *What you'll learn: Safe query binding, richer SQL expressions, aggregations, and multi-index planning.*

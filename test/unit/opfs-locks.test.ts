@@ -206,10 +206,18 @@ describe("OPFSStorageAdapter and WriteLock", () => {
   });
 
   it("bridges WorkerClient and attachWorkerHandler over message ports", async () => {
-    const fake = createFakeSyncHandle();
+    const handles = new Map<string, ReturnType<typeof createFakeSyncHandle>>();
+    const getOrCreateFake = (name: string) => {
+      let entry = handles.get(name);
+      if (entry === undefined) {
+        entry = createFakeSyncHandle();
+        handles.set(name, entry);
+      }
+      return entry;
+    };
     const fakeRoot: OpfsDirectoryLike = {
-      getFileHandle: async () => ({
-        createSyncAccessHandle: async () => fake.handle,
+      getFileHandle: async (name) => ({
+        createSyncAccessHandle: async () => getOrCreateFake(name).handle,
       }),
     };
 
@@ -267,7 +275,7 @@ describe("OPFSStorageAdapter and WriteLock", () => {
         expect(selected.rows).toEqual([{ id: "i1", price_cents: 15000n }]);
 
         yield* client.close();
-        expect(fake.isClosed()).toBe(true);
+        expect(handles.get("worker-unit.wal")?.isClosed()).toBe(true);
       }),
     );
   });

@@ -2,6 +2,7 @@ import { Effect, Layer } from "effect";
 import {
   StorageAdapter,
   StorageError,
+  type CheckpointSlot,
   type StorageAdapterShape,
   type StorageOperation,
 } from "./adapter";
@@ -36,6 +37,11 @@ export interface OpfsStorageOptions {
   readonly getRootDirectory?: () => Promise<OpfsDirectoryLike>;
 }
 
+export interface OpfsCheckpointHandles {
+  readonly A: SyncAccessHandleLike;
+  readonly B: SyncAccessHandleLike;
+}
+
 export interface OpfsStorageHandle {
   readonly fileName: string;
   readonly adapter: StorageAdapterShape;
@@ -43,6 +49,11 @@ export interface OpfsStorageHandle {
 }
 
 const DEFAULT_WAL_FILE_NAME = "miki-db.wal";
+
+export const checkpointFileNameForSlot = (
+  fileName: string,
+  slot: CheckpointSlot,
+): string => `${fileName}.ckpt-${slot.toLowerCase()}`;
 
 const toStorageError = (
   operation: StorageOperation,
@@ -55,11 +66,53 @@ const toStorageError = (
     cause,
   });
 
+const readAllFromSyncHandle = (handle: SyncAccessHandleLike): Uint8Array => {
+  const totalSize = handle.getSize();
+  if (totalSize === 0) {
+    return new Uint8Array(0);
+  }
+  const buffer = new Uint8Array(totalSize);
+  let totalRead = 0;
+  while (totalRead < totalSize) {
+    const bytesRead = handle.read(buffer.subarray(totalRead), {
+      at: totalRead,
+    });
+    if (bytesRead <= 0) {
+      break;
+    }
+    totalRead += bytesRead;
+  }
+  return totalRead === totalSize ? buffer : buffer.slice(0, totalRead);
+};
+
+const writeFullToSyncHandle = (
+  handle: SyncAccessHandleLike,
+  data: Uint8Array,
+): void => {
+  handle.truncate(0);
+  let totalWritten = 0;
+  while (totalWritten < data.byteLength) {
+    const written = handle.write(data.subarray(totalWritten), {
+      at: totalWritten,
+    });
+    if (written <= 0) {
+      throw new Error("OPFS sync access handle wrote 0 bytes");
+    }
+    totalWritten += written;
+  }
+  handle.flush();
+};
+
 export const makeOpfsStorageFromHandle = (
   handle: SyncAccessHandleLike,
   fileName: string = DEFAULT_WAL_FILE_NAME,
+  checkpointHandles?: OpfsCheckpointHandles,
 ): OpfsStorageHandle => {
   let closed = false;
+  const fallbackCheckpoints: Record<CheckpointSlot, Uint8Array> = {
+    A: new Uint8Array(0),
+    B: new Uint8Array(0),
+  };
 
   const ensureOpen = (
     operation: StorageOperation,
@@ -189,6 +242,33 @@ export const makeOpfsStorageFromHandle = (
           catch: (cause) => toStorageError("size", cause),
         });
       }),
+
+    readCheckpoint: (slot) =>
+      Effect.gen(function* () {
+        yield* ensureOpen("readCheckpoint");
+        if (checkpointHandles === undefined) {
+          return fallbackCheckpoints[slot].slice();
+        }
+        return yield* Effect.try({
+          try: () => readAllFromSyncHandle(checkpointHandles[slot]),
+          catch: (cause) => toStorageError("readCheckpoint", cause),
+        });
+      }),
+
+    writeCheckpoint: (slot, data) =>
+      Effect.gen(function* () {
+        yield* ensureOpen("writeCheckpoint");
+        if (checkpointHandles === undefined) {
+          fallbackCheckpoints[slot] = data.slice();
+          return;
+        }
+        yield* Effect.try({
+          try: () => {
+            writeFullToSyncHandle(checkpointHandles[slot], data);
+          },
+          catch: (cause) => toStorageError("writeCheckpoint", cause),
+        });
+      }),
   };
 
   const close = (): Effect.Effect<void, StorageError> =>
@@ -200,6 +280,8 @@ export const makeOpfsStorageFromHandle = (
       return Effect.try({
         try: () => {
           handle.close();
+          checkpointHandles?.A.close();
+          checkpointHandles?.B.close();
         },
         catch: (cause) => toStorageError("flush", cause),
       });
@@ -245,16 +327,36 @@ export const openOpfsStorage = (
           create: true,
         });
       }
-      const fileHandle = await directory.getFileHandle(fileName, {
-        create: true,
-      });
-      if (typeof fileHandle.createSyncAccessHandle !== "function") {
-        throw new Error(
-          "OPFS createSyncAccessHandle() is only available inside a Dedicated Web Worker",
-        );
+
+      const openSync = async (name: string): Promise<SyncAccessHandleLike> => {
+        const fileHandle = await directory.getFileHandle(name, {
+          create: true,
+        });
+        if (typeof fileHandle.createSyncAccessHandle !== "function") {
+          throw new Error(
+            "OPFS createSyncAccessHandle() is only available inside a Dedicated Web Worker",
+          );
+        }
+        return fileHandle.createSyncAccessHandle();
+      };
+
+      const walHandle = await openSync(fileName);
+      let ckptA: SyncAccessHandleLike | undefined;
+      let ckptB: SyncAccessHandleLike | undefined;
+      try {
+        ckptA = await openSync(checkpointFileNameForSlot(fileName, "A"));
+        ckptB = await openSync(checkpointFileNameForSlot(fileName, "B"));
+      } catch (cause) {
+        ckptA?.close();
+        ckptB?.close();
+        walHandle.close();
+        throw cause;
       }
-      const syncHandle = await fileHandle.createSyncAccessHandle();
-      return makeOpfsStorageFromHandle(syncHandle, fileName);
+
+      return makeOpfsStorageFromHandle(walHandle, fileName, {
+        A: ckptA,
+        B: ckptB,
+      });
     },
     catch: (cause) => toStorageError("read", cause),
   });

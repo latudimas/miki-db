@@ -1,4 +1,8 @@
 import { Data, Effect } from "effect";
+import type {
+  AutoCompactionConfig,
+  CheckpointReport,
+} from "../engine/compaction";
 import type { OutboxRecord } from "../outbox/types";
 import type { QueryStatement } from "../query/ast";
 import type { QueryResult } from "../query/executor";
@@ -33,6 +37,7 @@ export interface OpenWorkerDatabaseOptions {
   readonly directoryPath?: ReadonlyArray<string>;
   readonly lockName?: string;
   readonly trackedTables?: ReadonlyArray<string>;
+  readonly autoCompaction?: AutoCompactionConfig;
 }
 
 export interface WorkerDatabaseClient {
@@ -57,6 +62,7 @@ export interface WorkerDatabaseClient {
     seq: bigint,
   ) => Effect.Effect<OutboxRecord, WorkerClientError>;
   readonly storageSize: () => Effect.Effect<number, WorkerClientError>;
+  readonly checkpoint: () => Effect.Effect<CheckpointReport, WorkerClientError>;
   readonly close: () => Effect.Effect<void, WorkerClientError>;
   readonly terminate: () => void;
 }
@@ -73,6 +79,7 @@ type RequestPayload =
       readonly directoryPath?: ReadonlyArray<string>;
       readonly lockName?: string;
       readonly trackedTables?: ReadonlyArray<string>;
+      readonly autoCompaction?: AutoCompactionConfig;
     }
   | { readonly kind: "EXEC_SQL"; readonly sql: string }
   | { readonly kind: "EXEC_STATEMENT"; readonly statement: QueryStatement }
@@ -80,6 +87,7 @@ type RequestPayload =
   | { readonly kind: "OUTBOX_PENDING" }
   | { readonly kind: "OUTBOX_ACK"; readonly seq: bigint }
   | { readonly kind: "STORAGE_SIZE" }
+  | { readonly kind: "CHECKPOINT" }
   | { readonly kind: "CLOSE" };
 
 export const makeWorkerClient = (worker: WorkerLike): WorkerDatabaseClient => {
@@ -156,6 +164,9 @@ export const makeWorkerClient = (worker: WorkerLike): WorkerDatabaseClient => {
         ...(options.trackedTables !== undefined
           ? { trackedTables: options.trackedTables }
           : {}),
+        ...(options.autoCompaction !== undefined
+          ? { autoCompaction: options.autoCompaction }
+          : {}),
       }),
     executeSql: (sql) => send<QueryResult>({ kind: "EXEC_SQL", sql }),
     executeStatement: (statement) =>
@@ -167,6 +178,7 @@ export const makeWorkerClient = (worker: WorkerLike): WorkerDatabaseClient => {
     acknowledgeOutbox: (seq) =>
       send<OutboxRecord>({ kind: "OUTBOX_ACK", seq }),
     storageSize: () => send<number>({ kind: "STORAGE_SIZE" }),
+    checkpoint: () => send<CheckpointReport>({ kind: "CHECKPOINT" }),
     close: () => Effect.asVoid(send<{ readonly closed: true }>({ kind: "CLOSE" })),
     terminate: () => {
       const error = new WorkerClientError({
