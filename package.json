@@ -3,6 +3,29 @@
   "version": "0.0.1",
   "description": "Pure-TypeScript, zero-Wasm, browser-native relational database engine built with Effect-TS and backed by a binary WAL on OPFS",
   "license": "MIT",
+  "author": "latudimas",
+  "homepage": "https://github.com/latudimas/miki-db#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/latudimas/miki-db.git"
+  },
+  "bugs": {
+    "url": "https://github.com/latudimas/miki-db/issues"
+  },
+  "keywords": [
+    "database",
+    "sql",
+    "opfs",
+    "wal",
+    "btree",
+    "effect",
+    "browser",
+    "local-first",
+    "typescript"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -29,6 +52,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "rm -rf dist && tsc -p tsconfig.build.json && vite build --config vite.config.build.ts",
+    "prepublishOnly": "pnpm quint:check && pnpm typecheck && pnpm test && pnpm build",
     "test": "vitest run --project unit --project browser",
     "test:browser": "vitest run --project browser",
     "test:browser:webkit": "vitest run --project browser-webkit",
