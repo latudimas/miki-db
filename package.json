@@ -10,8 +10,9 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --project unit --project browser",
     "test:browser": "vitest run --project browser",
+    "bench": "vitest run --project bench",
     "playground": "vite --open /test/playground/",
     "quint:check": "quint typecheck specs/wal.qnt && quint typecheck specs/tx.qnt && quint typecheck specs/outbox.qnt && quint typecheck specs/btree.qnt"
   },

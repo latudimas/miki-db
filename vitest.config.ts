@@ -14,6 +14,13 @@ export default defineConfig({
       },
       {
         test: {
+          name: "bench",
+          environment: "node",
+          include: ["test/bench/**/*.bench.test.ts"],
+        },
+      },
+      {
+        test: {
           name: "browser",
           include: ["test/browser/**/*.test.ts"],
           browser: {
