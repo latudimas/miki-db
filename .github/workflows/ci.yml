@@ -34,6 +34,8 @@ jobs:
       - name: Run Node unit and fuzz tests
         run: nix develop --command pnpm exec vitest run --project unit
       - name: Install Playwright browsers (Chromium & WebKit)
-        run: nix develop --command sh -c 'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=0 pnpm exec playwright install --with-deps chromium webkit'
+        run: |
+          sudo apt-get update && sudo apt-get install -y gsettings-desktop-schemas
+          nix develop --command sh -c 'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=0 pnpm exec playwright install --with-deps chromium webkit'
       - name: Run Chromium and WebKit OPFS browser tests
-        run: nix develop --command sh -c 'pnpm test:browser && (pnpm test:browser:webkit || (DEBUG=pw:browser pnpm test:browser:webkit; exit 1))'
+        run: nix develop --command sh -c 'XDG_DATA_DIRS="${XDG_DATA_DIRS:+$XDG_DATA_DIRS:}/usr/local/share:/usr/share" pnpm test:browser:all'
