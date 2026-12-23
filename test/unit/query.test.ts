@@ -257,7 +257,7 @@ describe("Phase 4 dual query API and shared AST parity", () => {
       { id: "p2", price_cents: 48000n },
       { id: "p1", price_cents: 35000n },
     ]);
-    expect(builderOut.byOrScan.usedIndex).toBe("id");
+    expect(builderOut.byOrScan.usedIndex).toBe("category|id");
     expect(builderOut.byOrScan.rows).toEqual([{ id: "p3" }]);
     expect(builderOut.updated.affectedCount).toBe(1);
     expect(builderOut.deleted.affectedCount).toBe(1);

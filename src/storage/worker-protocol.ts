@@ -6,7 +6,7 @@ import type { RecoveryReport } from "../engine/replay";
 import type { OutboxRecord } from "../outbox/types";
 import type { QueryStatement } from "../query/ast";
 import type { QueryResult } from "../query/executor";
-import type { TableSchema } from "../schema/types";
+import type { SqlValue, TableSchema } from "../schema/types";
 
 export interface OpenDatabaseRequest {
   readonly id: number;
@@ -22,12 +22,14 @@ export interface ExecSqlRequest {
   readonly id: number;
   readonly kind: "EXEC_SQL";
   readonly sql: string;
+  readonly params?: ReadonlyArray<SqlValue>;
 }
 
 export interface ExecStatementRequest {
   readonly id: number;
   readonly kind: "EXEC_STATEMENT";
   readonly statement: QueryStatement;
+  readonly params?: ReadonlyArray<SqlValue>;
 }
 
 export interface ListTablesRequest {

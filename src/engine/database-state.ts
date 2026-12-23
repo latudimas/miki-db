@@ -33,6 +33,18 @@ export class DatabaseState {
     });
   }
 
+  hasTable(tableName: string): boolean {
+    return this.tables.has(tableName);
+  }
+
+  dropTable(tableName: string): Effect.Effect<void, TableNotFoundError> {
+    if (!this.tables.has(tableName)) {
+      return Effect.fail(new TableNotFoundError({ tableName }));
+    }
+    this.tables.delete(tableName);
+    return Effect.void;
+  }
+
   getTable(
     tableName: string,
   ): Effect.Effect<BTreeTableStore, TableNotFoundError> {

@@ -1,16 +1,21 @@
 import { Effect } from "effect";
 import type { ColumnDefinition, ColumnType } from "../schema/types";
 import type {
+  AggregateFunction,
   ColumnAssignment,
   ComparisonOperator,
   CreateIndexStatement,
   CreateTableStatement,
   DeleteStatement,
   DropIndexStatement,
+  DropTableStatement,
+  HavingExpr,
+  HavingTarget,
   InsertStatement,
   OrderByClause,
   OrderDirection,
   QueryStatement,
+  SelectItem,
   SelectStatement,
   SqlLiteral,
   UpdateStatement,
@@ -34,8 +39,16 @@ const isColumnTypeKeyword = (value: string): value is ColumnType =>
   value === "BLOB" ||
   value === "BOOLEAN";
 
+const isAggregateKeyword = (value: string): value is AggregateFunction =>
+  value === "COUNT" ||
+  value === "SUM" ||
+  value === "MIN" ||
+  value === "MAX" ||
+  value === "AVG";
+
 class SqlParser {
   private index = 0;
+  private nextParamIndex = 0;
 
   constructor(private readonly tokens: ReadonlyArray<SqlToken>) {}
 
@@ -55,7 +68,7 @@ class SqlParser {
           statement = yield* this.parseCreate();
           break;
         case "DROP":
-          statement = yield* this.parseDropIndex();
+          statement = yield* this.parseDrop();
           break;
         case "INSERT":
           statement = yield* this.parseInsert();
@@ -113,6 +126,47 @@ class SqlParser {
     });
   }
 
+  private parseDrop(): Effect.Effect<
+    DropTableStatement | DropIndexStatement,
+    SqlParseError
+  > {
+    return Effect.gen({ self: this }, function* () {
+      yield* this.expectKeyword("DROP");
+      const next = this.peek();
+      if (next.kind === "KEYWORD" && next.value === "TABLE") {
+        this.advance();
+        let ifExists = false;
+        if (this.matchKeyword("IF")) {
+          yield* this.expectKeyword("EXISTS");
+          ifExists = true;
+        }
+        const table = yield* this.expectIdentifier();
+        return {
+          kind: "DROP_TABLE",
+          table,
+          ifExists,
+        };
+      }
+      if (next.kind === "KEYWORD" && next.value === "INDEX") {
+        this.advance();
+        const indexName = yield* this.expectIdentifier();
+        let table: string | null = null;
+        if (this.matchKeyword("ON")) {
+          table = yield* this.expectIdentifier();
+        }
+        return {
+          kind: "DROP_INDEX",
+          indexName,
+          table,
+        };
+      }
+      return yield* this.failAt(
+        next,
+        `Expected TABLE or INDEX after DROP, found '${next.value || next.kind}'`,
+      );
+    });
+  }
+
   private parseCreateIndexBody(): Effect.Effect<
     CreateIndexStatement,
     SqlParseError
@@ -148,29 +202,18 @@ class SqlParser {
     });
   }
 
-  private parseDropIndex(): Effect.Effect<DropIndexStatement, SqlParseError> {
-    return Effect.gen({ self: this }, function* () {
-      yield* this.expectKeyword("DROP");
-      yield* this.expectKeyword("INDEX");
-      const indexName = yield* this.expectIdentifier();
-      let table: string | null = null;
-      if (this.matchKeyword("ON")) {
-        table = yield* this.expectIdentifier();
-      }
-      return {
-        kind: "DROP_INDEX",
-        indexName,
-        table,
-      };
-    });
-  }
-
   private parseCreateTableBody(): Effect.Effect<
     CreateTableStatement,
     SqlParseError
   > {
     return Effect.gen({ self: this }, function* () {
       yield* this.expectKeyword("TABLE");
+      let ifNotExists = false;
+      if (this.matchKeyword("IF")) {
+        yield* this.expectKeyword("NOT");
+        yield* this.expectKeyword("EXISTS");
+        ifNotExists = true;
+      }
       const tableName = yield* this.expectIdentifier();
       yield* this.expectKind("LPAREN");
 
@@ -264,6 +307,7 @@ class SqlParser {
           columns,
           indexes,
         },
+        ...(ifNotExists ? { ifNotExists: true } : {}),
       };
     });
   }
@@ -375,25 +419,103 @@ class SqlParser {
     });
   }
 
+  private parseAggregateCall(): Effect.Effect<
+    { readonly fn: AggregateFunction; readonly column: string | "*" },
+    SqlParseError
+  > {
+    return Effect.gen({ self: this }, function* () {
+      const fnToken = this.peek();
+      if (fnToken.kind !== "KEYWORD" || !isAggregateKeyword(fnToken.value)) {
+        return yield* this.failAt(
+          fnToken,
+          `Expected aggregate function, found '${fnToken.value || fnToken.kind}'`,
+        );
+      }
+      const fn: AggregateFunction = fnToken.value;
+      this.advance();
+      yield* this.expectKind("LPAREN");
+      let column: string | "*";
+      if (this.peek().kind === "STAR") {
+        if (fn !== "COUNT") {
+          return yield* this.failAt(
+            this.peek(),
+            `Only COUNT(*) supports '*' argument`,
+          );
+        }
+        this.advance();
+        column = "*";
+      } else {
+        column = yield* this.expectIdentifier();
+      }
+      yield* this.expectKind("RPAREN");
+      return { fn, column };
+    });
+  }
+
   private parseSelect(): Effect.Effect<SelectStatement, SqlParseError> {
     return Effect.gen({ self: this }, function* () {
       yield* this.expectKeyword("SELECT");
 
       let columns: ReadonlyArray<string> | "*";
+      let selectItems: Array<SelectItem> | undefined;
+
       if (this.peek().kind === "STAR") {
         this.advance();
         columns = "*";
       } else {
-        const selected: Array<string> = [];
+        const parsedItems: Array<SelectItem> = [];
+        let hasAggregateOrAlias = false;
+
         while (true) {
-          selected.push(yield* this.expectIdentifier());
+          const next = this.peek();
+          if (next.kind === "KEYWORD" && isAggregateKeyword(next.value)) {
+            hasAggregateOrAlias = true;
+            const agg = yield* this.parseAggregateCall();
+            let alias: string | undefined;
+            if (this.matchKeyword("AS")) {
+              alias = yield* this.expectIdentifier();
+            }
+            parsedItems.push({
+              kind: "AGGREGATE",
+              fn: agg.fn,
+              column: agg.column,
+              ...(alias !== undefined ? { alias } : {}),
+            });
+          } else {
+            const colName = yield* this.expectIdentifier();
+            let alias: string | undefined;
+            if (this.matchKeyword("AS")) {
+              hasAggregateOrAlias = true;
+              alias = yield* this.expectIdentifier();
+            }
+            parsedItems.push({
+              kind: "COLUMN",
+              column: colName,
+              ...(alias !== undefined ? { alias } : {}),
+            });
+          }
+
           if (this.peek().kind === "COMMA") {
             this.advance();
             continue;
           }
           break;
         }
-        columns = selected;
+
+        if (hasAggregateOrAlias) {
+          selectItems = parsedItems;
+          columns = parsedItems.map((item) =>
+            item.alias !== undefined
+              ? item.alias
+              : item.kind === "COLUMN"
+                ? item.column
+                : `${item.fn}(${item.column})`,
+          );
+        } else {
+          columns = parsedItems.map((item) =>
+            item.kind === "COLUMN" ? item.column : item.column,
+          );
+        }
       }
 
       yield* this.expectKeyword("FROM");
@@ -404,11 +526,39 @@ class SqlParser {
         where = yield* this.parseOrExpr();
       }
 
+      let groupBy: Array<string> | undefined;
+      if (this.matchKeyword("GROUP")) {
+        yield* this.expectKeyword("BY");
+        groupBy = [];
+        while (true) {
+          groupBy.push(yield* this.expectIdentifier());
+          if (this.peek().kind === "COMMA") {
+            this.advance();
+            continue;
+          }
+          break;
+        }
+      }
+
+      let having: HavingExpr | null | undefined;
+      if (this.matchKeyword("HAVING")) {
+        having = yield* this.parseHavingOrExpr();
+      }
+
       const orderBy: Array<OrderByClause> = [];
       if (this.matchKeyword("ORDER")) {
         yield* this.expectKeyword("BY");
         while (true) {
-          const column = yield* this.expectIdentifier();
+          let column: string;
+          if (
+            this.peek().kind === "KEYWORD" &&
+            isAggregateKeyword(this.peek().value)
+          ) {
+            const agg = yield* this.parseAggregateCall();
+            column = `${agg.fn}(${agg.column})`;
+          } else {
+            column = yield* this.expectIdentifier();
+          }
           let direction: OrderDirection = "ASC";
           if (this.matchKeyword("ASC")) {
             direction = "ASC";
@@ -438,10 +588,89 @@ class SqlParser {
         kind: "SELECT",
         table,
         columns,
+        ...(selectItems !== undefined ? { selectItems } : {}),
         where,
+        ...(groupBy !== undefined ? { groupBy } : {}),
+        ...(having !== undefined ? { having } : {}),
         orderBy,
         limit,
         offset,
+      };
+    });
+  }
+
+  private parseHavingOrExpr(): Effect.Effect<HavingExpr, SqlParseError> {
+    return Effect.gen({ self: this }, function* () {
+      let left = yield* this.parseHavingAndExpr();
+      while (this.matchKeyword("OR")) {
+        const right = yield* this.parseHavingAndExpr();
+        left = {
+          kind: "LOGICAL",
+          operator: "OR",
+          left,
+          right,
+        };
+      }
+      return left;
+    });
+  }
+
+  private parseHavingAndExpr(): Effect.Effect<HavingExpr, SqlParseError> {
+    return Effect.gen({ self: this }, function* () {
+      let left = yield* this.parseHavingPrimaryExpr();
+      while (this.matchKeyword("AND")) {
+        const right = yield* this.parseHavingPrimaryExpr();
+        left = {
+          kind: "LOGICAL",
+          operator: "AND",
+          left,
+          right,
+        };
+      }
+      return left;
+    });
+  }
+
+  private parseHavingPrimaryExpr(): Effect.Effect<HavingExpr, SqlParseError> {
+    return Effect.gen({ self: this }, function* () {
+      if (this.peek().kind === "LPAREN") {
+        this.advance();
+        const inner = yield* this.parseHavingOrExpr();
+        yield* this.expectKind("RPAREN");
+        return inner;
+      }
+
+      let target: HavingTarget;
+      const next = this.peek();
+      if (next.kind === "KEYWORD" && isAggregateKeyword(next.value)) {
+        const agg = yield* this.parseAggregateCall();
+        target = {
+          kind: "AGGREGATE",
+          fn: agg.fn,
+          column: agg.column,
+        };
+      } else {
+        target = {
+          kind: "COLUMN",
+          column: yield* this.expectIdentifier(),
+        };
+      }
+
+      const opToken = this.peek();
+      if (opToken.kind !== "OPERATOR") {
+        return yield* this.failAt(
+          opToken,
+          `Expected comparison operator in HAVING clause`,
+        );
+      }
+      this.advance();
+      const value = yield* this.parseLiteral();
+
+      return {
+        kind: "COMPARE",
+        target,
+        operator: opToken.value as ComparisonOperator,
+        value,
       };
     });
   }
@@ -498,6 +727,58 @@ class SqlParser {
         };
       }
 
+      const negated = this.matchKeyword("NOT");
+
+      if (this.matchKeyword("BETWEEN")) {
+        const low = yield* this.parseLiteral();
+        yield* this.expectKeyword("AND");
+        const high = yield* this.parseLiteral();
+        return {
+          kind: "BETWEEN",
+          column,
+          low,
+          high,
+          negated,
+        };
+      }
+
+      if (this.matchKeyword("IN")) {
+        yield* this.expectKind("LPAREN");
+        const values: Array<SqlLiteral> = [];
+        while (true) {
+          values.push(yield* this.parseLiteral());
+          if (this.peek().kind === "COMMA") {
+            this.advance();
+            continue;
+          }
+          break;
+        }
+        yield* this.expectKind("RPAREN");
+        return {
+          kind: "IN",
+          column,
+          values,
+          negated,
+        };
+      }
+
+      if (this.matchKeyword("LIKE")) {
+        const pattern = yield* this.parseLiteral();
+        return {
+          kind: "LIKE",
+          column,
+          pattern,
+          negated,
+        };
+      }
+
+      if (negated) {
+        return yield* this.failAt(
+          this.peek(),
+          `Expected BETWEEN, IN, or LIKE after NOT`,
+        );
+      }
+
       const opToken = this.peek();
       if (opToken.kind !== "OPERATOR") {
         return yield* this.failAt(
@@ -520,6 +801,15 @@ class SqlParser {
   private parseLiteral(): Effect.Effect<SqlLiteral, SqlParseError> {
     const token = this.peek();
     switch (token.kind) {
+      case "QUESTION": {
+        this.advance();
+        const index = this.nextParamIndex;
+        this.nextParamIndex += 1;
+        return Effect.succeed({
+          kind: "PARAM",
+          index,
+        });
+      }
       case "INTEGER":
         this.advance();
         return Effect.succeed({

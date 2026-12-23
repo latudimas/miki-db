@@ -167,7 +167,7 @@ export const createWorkerMessageProcessor = (
               message: "Database session is not open in worker",
             });
           }
-          return yield* executeSql(request.sql).pipe(
+          return yield* executeSql(request.sql, request.params).pipe(
             Effect.provide(session.engineLayer),
           );
         });
@@ -180,9 +180,10 @@ export const createWorkerMessageProcessor = (
               message: "Database session is not open in worker",
             });
           }
-          return yield* executeStatement(request.statement).pipe(
-            Effect.provide(session.engineLayer),
-          );
+          return yield* executeStatement(
+            request.statement,
+            request.params,
+          ).pipe(Effect.provide(session.engineLayer));
         });
 
       case "LIST_TABLES":

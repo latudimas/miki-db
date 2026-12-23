@@ -78,11 +78,11 @@ Check off tasks as they pass verification. Each phase includes a short **What Yo
 
 ## Phase 9 — SQL Completeness & Query Planner Upgrades
 *What you'll learn: Safe query binding, richer SQL expressions, aggregations, and multi-index planning.*
-- [ ] **9.1** Add parameterized query bindings (`?` placeholders) to SQL parser, AST, and executor
-- [ ] **9.2** Add `CREATE TABLE IF NOT EXISTS`, `DROP TABLE [IF EXISTS]`, `BETWEEN`, `IN (...)`, and `LIKE`
-- [ ] **9.3** Add aggregates and grouping (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `GROUP BY`, `HAVING`) with `bigint`-safe integer accumulation
-- [ ] **9.4** Upgrade planner with multi-index `OR` union and `AND` intersection
-- [ ] **9.5** Write SQL + query builder parity tests for all new clauses and aggregates
+- [x] **9.1** Add parameterized query bindings (`?` placeholders) to SQL parser, AST, and executor
+- [x] **9.2** Add `CREATE TABLE IF NOT EXISTS`, `DROP TABLE [IF EXISTS]`, `BETWEEN`, `IN (...)`, and `LIKE`
+- [x] **9.3** Add aggregates and grouping (`COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `GROUP BY`, `HAVING`) with `bigint`-safe integer accumulation
+- [x] **9.4** Upgrade planner with multi-index `OR` union and `AND` intersection
+- [x] **9.5** Write SQL + query builder parity tests for all new clauses and aggregates
 
 ## Phase 10 — Worker Outbox Parity, Reactive Queries & Diagnostics
 *What you'll learn: Exposing full transactional outbox semantics over Web Workers and streaming live query updates via Effect.*

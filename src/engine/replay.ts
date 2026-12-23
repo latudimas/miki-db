@@ -58,6 +58,8 @@ const applyWalRecord = (
         const table = yield* state.getTable(record.tableName);
         yield* table.dropIndex(record.indexName);
       });
+    case "DROP_TABLE":
+      return state.dropTable(record.tableName);
   }
 };
 

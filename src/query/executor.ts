@@ -17,6 +17,7 @@ import type {
 import {
   cloneRow,
   cloneSqlValue,
+  encodeTypedIndexKey,
   type ColumnDefinition,
   type IndexDefinition,
   type PrimaryKeyValue,
@@ -27,14 +28,19 @@ import {
 import { SchemaError, validateColumnValue } from "../schema/validator";
 import type { StorageError } from "../storage/adapter";
 import type {
+  AggregateFunction,
   ComparisonOperator,
   CreateIndexStatement,
   CreateTableStatement,
   DeleteStatement,
   DropIndexStatement,
+  DropTableStatement,
+  HavingExpr,
+  HavingTarget,
   InsertStatement,
   OrderByClause,
   QueryStatement,
+  SelectItem,
   SelectStatement,
   SqlLiteral,
   UpdateStatement,
@@ -50,6 +56,12 @@ import { parseSql } from "./parser";
 export interface CreateTableResult {
   readonly kind: "CREATE_TABLE";
   readonly schema: TableSchema;
+}
+
+export interface DropTableResult {
+  readonly kind: "DROP_TABLE";
+  readonly table: string;
+  readonly dropped: boolean;
 }
 
 export interface CreateIndexResult {
@@ -88,6 +100,7 @@ export interface SelectResult {
 
 export type QueryResult =
   | CreateTableResult
+  | DropTableResult
   | CreateIndexResult
   | DropIndexResult
   | InsertResult
@@ -127,6 +140,7 @@ interface ColumnPredicateConstraints {
   equalities: Array<SqlLiteral>;
   lowers: Array<{ readonly value: SqlLiteral; readonly inclusive: boolean }>;
   uppers: Array<{ readonly value: SqlLiteral; readonly inclusive: boolean }>;
+  inLists: Array<ReadonlyArray<SqlLiteral>>;
 }
 
 interface ResolvedRangeBounds {
@@ -140,6 +154,145 @@ interface PlannedScan {
   readonly usedIndex: string | null;
   readonly orderSatisfied: boolean;
 }
+
+const paramValueToLiteral = (value: SqlValue): SqlLiteral => {
+  if (value === null) {
+    return { kind: "NULL" };
+  }
+  if (typeof value === "bigint") {
+    return { kind: "INTEGER", value };
+  }
+  if (typeof value === "string") {
+    return { kind: "TEXT", value };
+  }
+  if (typeof value === "number") {
+    return { kind: "REAL", value };
+  }
+  return { kind: "BLOB", value: value.slice() };
+};
+
+const resolveLiteralParam = (
+  literal: SqlLiteral,
+  params: ReadonlyArray<SqlValue> | undefined,
+): Effect.Effect<SqlLiteral, QueryExecutionError> => {
+  if (literal.kind !== "PARAM") {
+    return Effect.succeed(literal);
+  }
+  if (params === undefined || literal.index >= params.length) {
+    return Effect.fail(
+      new QueryExecutionError({
+        message: `Missing bound parameter at index ${literal.index}`,
+      }),
+    );
+  }
+  return Effect.succeed(paramValueToLiteral(params[literal.index]!));
+};
+
+const bindWhereParams = (
+  expr: WhereExpr | null,
+  params: ReadonlyArray<SqlValue> | undefined,
+): Effect.Effect<WhereExpr | null, QueryExecutionError> => {
+  if (expr === null) {
+    return Effect.succeed(null);
+  }
+  switch (expr.kind) {
+    case "IS_NULL":
+      return Effect.succeed(expr);
+    case "COMPARE":
+      return Effect.map(resolveLiteralParam(expr.value, params), (value) => ({
+        ...expr,
+        value,
+      }));
+    case "BETWEEN":
+      return Effect.gen(function* () {
+        const low = yield* resolveLiteralParam(expr.low, params);
+        const high = yield* resolveLiteralParam(expr.high, params);
+        return { ...expr, low, high };
+      });
+    case "IN":
+      return Effect.map(
+        Effect.all(expr.values.map((v) => resolveLiteralParam(v, params))),
+        (values) => ({ ...expr, values }),
+      );
+    case "LIKE":
+      return Effect.map(
+        resolveLiteralParam(expr.pattern, params),
+        (pattern) => ({ ...expr, pattern }),
+      );
+    case "LOGICAL":
+      return Effect.gen(function* () {
+        const left = (yield* bindWhereParams(expr.left, params))!;
+        const right = (yield* bindWhereParams(expr.right, params))!;
+        return { ...expr, left, right };
+      });
+  }
+};
+
+const bindHavingParams = (
+  expr: HavingExpr | null | undefined,
+  params: ReadonlyArray<SqlValue> | undefined,
+): Effect.Effect<HavingExpr | null | undefined, QueryExecutionError> => {
+  if (expr === undefined || expr === null) {
+    return Effect.succeed(expr);
+  }
+  if (expr.kind === "COMPARE") {
+    return Effect.map(resolveLiteralParam(expr.value, params), (value) => ({
+      ...expr,
+      value,
+    }));
+  }
+  return Effect.gen(function* () {
+    const left = (yield* bindHavingParams(expr.left, params))!;
+    const right = (yield* bindHavingParams(expr.right, params))!;
+    return { ...expr, left, right };
+  });
+};
+
+const bindStatementParams = (
+  statement: QueryStatement,
+  params: ReadonlyArray<SqlValue> | undefined,
+): Effect.Effect<QueryStatement, QueryExecutionError> => {
+  switch (statement.kind) {
+    case "CREATE_TABLE":
+    case "DROP_TABLE":
+    case "CREATE_INDEX":
+    case "DROP_INDEX":
+      return Effect.succeed(statement);
+    case "INSERT":
+      return Effect.map(
+        Effect.all(statement.values.map((v) => resolveLiteralParam(v, params))),
+        (values) => ({ ...statement, values }),
+      );
+    case "UPDATE":
+      return Effect.gen(function* () {
+        const assignments = yield* Effect.all(
+          statement.assignments.map((a) =>
+            Effect.map(resolveLiteralParam(a.value, params), (value) => ({
+              column: a.column,
+              value,
+            })),
+          ),
+        );
+        const where = yield* bindWhereParams(statement.where, params);
+        return { ...statement, assignments, where };
+      });
+    case "DELETE":
+      return Effect.map(bindWhereParams(statement.where, params), (where) => ({
+        ...statement,
+        where,
+      }));
+    case "SELECT":
+      return Effect.gen(function* () {
+        const where = yield* bindWhereParams(statement.where, params);
+        const having = yield* bindHavingParams(statement.having, params);
+        return {
+          ...statement,
+          where,
+          ...(having !== undefined ? { having } : {}),
+        };
+      });
+  }
+};
 
 const findColumn = (
   schema: TableSchema,
@@ -164,6 +317,15 @@ const resolveLiteralForColumn = (
   if (literal.kind === "NULL") {
     return validateColumnValue(tableName, column, null);
   }
+  if (literal.kind === "PARAM") {
+    return Effect.fail(
+      new SchemaError({
+        tableName,
+        columnName: column.name,
+        message: `Unbound parameter at index ${literal.index}`,
+      }),
+    );
+  }
 
   switch (column.type) {
     case "INTEGER": {
@@ -187,6 +349,14 @@ const resolveLiteralForColumn = (
           return Effect.succeed(0);
         }
         if (literal.value === 1n) {
+          return Effect.succeed(1);
+        }
+      }
+      if (literal.kind === "REAL") {
+        if (literal.value === 0) {
+          return Effect.succeed(0);
+        }
+        if (literal.value === 1) {
           return Effect.succeed(1);
         }
       }
@@ -261,6 +431,14 @@ const compareNonNullValues = (left: SqlValue, right: SqlValue): number => {
   if (typeof left === "number" && typeof right === "number") {
     return left < right ? -1 : left > right ? 1 : 0;
   }
+  if (typeof left === "bigint" && typeof right === "number") {
+    const numLeft = Number(left);
+    return numLeft < right ? -1 : numLeft > right ? 1 : 0;
+  }
+  if (typeof left === "number" && typeof right === "bigint") {
+    const numRight = Number(right);
+    return left < numRight ? -1 : left > numRight ? 1 : 0;
+  }
   if (left instanceof Uint8Array && right instanceof Uint8Array) {
     return compareBytes(left, right);
   }
@@ -285,6 +463,37 @@ const applyComparison = (
     case ">=":
       return ordering >= 0;
   }
+};
+
+const matchSqlLike = (text: string, pattern: string): boolean => {
+  const s = text.toLowerCase();
+  const p = pattern.toLowerCase();
+  let si = 0;
+  let pi = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  while (si < s.length) {
+    if (pi < p.length && (p[pi] === "_" || p[pi] === s[si])) {
+      si += 1;
+      pi += 1;
+    } else if (pi < p.length && p[pi] === "%") {
+      starIdx = pi;
+      matchIdx = si;
+      pi += 1;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx += 1;
+      si = matchIdx;
+    } else {
+      return false;
+    }
+  }
+
+  while (pi < p.length && p[pi] === "%") {
+    pi += 1;
+  }
+  return pi === p.length;
 };
 
 const evaluateWhere = (
@@ -317,6 +526,85 @@ const evaluateWhere = (
         const ordering = compareNonNullValues(rowValue, expectedValue);
         return applyComparison(expr.operator, ordering);
       });
+    case "BETWEEN":
+      return Effect.gen(function* () {
+        const column = yield* findColumn(schema, expr.column);
+        const rowValue = row[expr.column] ?? null;
+        if (
+          rowValue === null ||
+          expr.low.kind === "NULL" ||
+          expr.high.kind === "NULL"
+        ) {
+          return false;
+        }
+        const lowVal = yield* resolveLiteralForColumn(
+          schema.name,
+          column,
+          expr.low,
+        );
+        const highVal = yield* resolveLiteralForColumn(
+          schema.name,
+          column,
+          expr.high,
+        );
+        const inRange =
+          compareNonNullValues(rowValue, lowVal) >= 0 &&
+          compareNonNullValues(rowValue, highVal) <= 0;
+        return expr.negated ? !inRange : inRange;
+      });
+    case "IN":
+      return Effect.gen(function* () {
+        const column = yield* findColumn(schema, expr.column);
+        const rowValue = row[expr.column] ?? null;
+        if (rowValue === null) {
+          return false;
+        }
+        let matched = false;
+        let sawNull = false;
+        for (const litVal of expr.values) {
+          if (litVal.kind === "NULL") {
+            sawNull = true;
+            continue;
+          }
+          const resolved = yield* resolveLiteralForColumn(
+            schema.name,
+            column,
+            litVal,
+          );
+          if (compareNonNullValues(rowValue, resolved) === 0) {
+            matched = true;
+            break;
+          }
+        }
+        if (expr.negated) {
+          return !matched && !sawNull;
+        }
+        return matched;
+      });
+    case "LIKE":
+      return Effect.gen(function* () {
+        const column = yield* findColumn(schema, expr.column);
+        if (column.type !== "TEXT") {
+          return yield* Effect.fail(
+            new SchemaError({
+              tableName: schema.name,
+              columnName: column.name,
+              message: `LIKE operator requires TEXT column, received ${column.type}`,
+            }),
+          );
+        }
+        const rowValue = row[expr.column] ?? null;
+        if (rowValue === null || expr.pattern.kind === "NULL") {
+          return false;
+        }
+        const patternValue = (yield* resolveLiteralForColumn(
+          schema.name,
+          column,
+          expr.pattern,
+        )) as string;
+        const matched = matchSqlLike(rowValue as string, patternValue);
+        return expr.negated ? !matched : matched;
+      });
     case "LOGICAL":
       return Effect.gen(function* () {
         const leftMatch = yield* evaluateWhere(schema, row, expr.left);
@@ -334,6 +622,13 @@ const evaluateWhere = (
   }
 };
 
+const flattenOrBranches = (expr: WhereExpr): ReadonlyArray<WhereExpr> => {
+  if (expr.kind === "LOGICAL" && expr.operator === "OR") {
+    return [...flattenOrBranches(expr.left), ...flattenOrBranches(expr.right)];
+  }
+  return [expr];
+};
+
 const collectConjunctivePredicates = (
   expr: WhereExpr | null,
 ): {
@@ -346,7 +641,7 @@ const collectConjunctivePredicates = (
   const getBucket = (column: string): ColumnPredicateConstraints => {
     let bucket = byColumn.get(column);
     if (bucket === undefined) {
-      bucket = { equalities: [], lowers: [], uppers: [] };
+      bucket = { equalities: [], lowers: [], uppers: [], inLists: [] };
       byColumn.set(column, bucket);
     }
     return bucket;
@@ -362,8 +657,36 @@ const collectConjunctivePredicates = (
       }
       return;
     }
-    if (node.kind === "IS_NULL") {
+    if (node.kind === "IS_NULL" || node.kind === "LIKE") {
       hasResidual = true;
+      return;
+    }
+    if (node.kind === "BETWEEN") {
+      if (
+        node.negated ||
+        node.low.kind === "NULL" ||
+        node.high.kind === "NULL"
+      ) {
+        hasResidual = true;
+        return;
+      }
+      const bucket = getBucket(node.column);
+      bucket.lowers.push({ value: node.low, inclusive: true });
+      bucket.uppers.push({ value: node.high, inclusive: true });
+      return;
+    }
+    if (node.kind === "IN") {
+      if (node.negated || node.values.length === 0) {
+        hasResidual = true;
+        return;
+      }
+      const nonNulls = node.values.filter((v) => v.kind !== "NULL");
+      if (nonNulls.length === 0) {
+        hasResidual = true;
+        return;
+      }
+      const bucket = getBucket(node.column);
+      bucket.inLists.push(nonNulls);
       return;
     }
     if (node.value.kind === "NULL") {
@@ -479,7 +802,200 @@ const checkIndexOrderMatch = (
   return { matches: true, reverse: direction === "DESC" };
 };
 
-const planAndScanCandidates = (
+interface CandidatePlan {
+  readonly score: number;
+  readonly isPrimaryKey: boolean;
+  readonly indexName: string;
+  readonly columns: ReadonlyArray<string>;
+  readonly prefixEqCount: number;
+  readonly hasRange: boolean;
+  readonly hasInList: boolean;
+  readonly orderSatisfied: boolean;
+  readonly reverse: boolean;
+  readonly canPushdownLimit: boolean;
+  readonly coveredColumns: ReadonlySet<string>;
+}
+
+const executeCandidatePlan = (
+  reader: ReadableEngine,
+  schema: TableSchema,
+  byColumn: Map<string, ColumnPredicateConstraints>,
+  plan: CandidatePlan,
+  pushdownLimit: number | null,
+): Effect.Effect<
+  PlannedScan,
+  QueryExecutionError | SchemaError | TableNotFoundError | IndexNotFoundError
+> =>
+  Effect.gen(function* () {
+    const pkCol = yield* findColumn(schema, schema.primaryKey);
+
+    if (plan.isPrimaryKey) {
+      const pkPred = byColumn.get(schema.primaryKey);
+      if (plan.prefixEqCount === 1 && pkPred !== undefined) {
+        const pkValue = (yield* resolveLiteralForColumn(
+          schema.name,
+          pkCol,
+          pkPred.equalities[0]!,
+        )) as PrimaryKeyValue;
+        const found = yield* reader.getByPrimaryKey(schema.name, pkValue);
+        return {
+          rows: found === undefined ? [] : [found],
+          usedIndex: schema.primaryKey,
+          orderSatisfied: true,
+        };
+      }
+
+      if (plan.hasInList && pkPred !== undefined) {
+        const dedup = new Map<string, RowRecord>();
+        for (const litVal of pkPred.inLists[0]!) {
+          const pkVal = (yield* resolveLiteralForColumn(
+            schema.name,
+            pkCol,
+            litVal,
+          )) as PrimaryKeyValue;
+          const found = yield* reader.getByPrimaryKey(schema.name, pkVal);
+          if (found !== undefined) {
+            dedup.set(encodeTypedIndexKey(pkCol.type, pkVal), found);
+          }
+        }
+        return {
+          rows: Array.from(dedup.values()),
+          usedIndex: schema.primaryKey,
+          orderSatisfied: false,
+        };
+      }
+
+      let lower:
+        | { readonly value: PrimaryKeyValue; readonly inclusive: boolean }
+        | undefined;
+      let upper:
+        | { readonly value: PrimaryKeyValue; readonly inclusive: boolean }
+        | undefined;
+
+      if (plan.hasRange && pkPred !== undefined) {
+        const resolved = yield* resolveTightestRangeBounds(
+          schema.name,
+          pkCol,
+          pkPred,
+        );
+        if (resolved.impossible) {
+          return {
+            rows: [],
+            usedIndex: schema.primaryKey,
+            orderSatisfied: plan.orderSatisfied,
+          };
+        }
+        if (resolved.lower !== undefined) {
+          lower = {
+            value: resolved.lower.value as PrimaryKeyValue,
+            inclusive: resolved.lower.inclusive,
+          };
+        }
+        if (resolved.upper !== undefined) {
+          upper = {
+            value: resolved.upper.value as PrimaryKeyValue,
+            inclusive: resolved.upper.inclusive,
+          };
+        }
+      }
+
+      const rows = yield* reader.scanPrimaryKeyRange(schema.name, {
+        ...(lower !== undefined ? { lower } : {}),
+        ...(upper !== undefined ? { upper } : {}),
+        reverse: plan.reverse,
+        ...(plan.canPushdownLimit && pushdownLimit !== null
+          ? { limit: pushdownLimit }
+          : {}),
+      });
+      return {
+        rows,
+        usedIndex: schema.primaryKey,
+        orderSatisfied: plan.orderSatisfied,
+      };
+    }
+
+    const prefixValues: Array<SqlValue> = [];
+    for (let i = 0; i < plan.prefixEqCount; i += 1) {
+      const colName = plan.columns[i]!;
+      const colDef = yield* findColumn(schema, colName);
+      const litVal = byColumn.get(colName)!.equalities[0]!;
+      prefixValues.push(
+        yield* resolveLiteralForColumn(schema.name, colDef, litVal),
+      );
+    }
+
+    if (plan.hasInList) {
+      const inColName = plan.columns[plan.prefixEqCount]!;
+      const inColDef = yield* findColumn(schema, inColName);
+      const inValues = byColumn.get(inColName)!.inLists[0]!;
+      const dedup = new Map<string, RowRecord>();
+      for (const litVal of inValues) {
+        const resolved = yield* resolveLiteralForColumn(
+          schema.name,
+          inColDef,
+          litVal,
+        );
+        const batch = yield* reader.scanIndexRange(
+          schema.name,
+          plan.indexName,
+          {
+            prefixValues: [...prefixValues, resolved],
+          },
+        );
+        for (const row of batch) {
+          const pkKey = encodeTypedIndexKey(
+            pkCol.type,
+            row[schema.primaryKey] as PrimaryKeyValue,
+          );
+          dedup.set(pkKey, row);
+        }
+      }
+      return {
+        rows: Array.from(dedup.values()),
+        usedIndex: plan.indexName,
+        orderSatisfied: false,
+      };
+    }
+
+    let lower: RangeColumnBound | undefined;
+    let upper: RangeColumnBound | undefined;
+    if (plan.hasRange) {
+      const rangeColName = plan.columns[plan.prefixEqCount]!;
+      const rangeColDef = yield* findColumn(schema, rangeColName);
+      const resolved = yield* resolveTightestRangeBounds(
+        schema.name,
+        rangeColDef,
+        byColumn.get(rangeColName)!,
+      );
+      if (resolved.impossible) {
+        return {
+          rows: [],
+          usedIndex: plan.indexName,
+          orderSatisfied: plan.orderSatisfied,
+        };
+      }
+      lower = resolved.lower;
+      upper = resolved.upper;
+    }
+
+    const rows = yield* reader.scanIndexRange(schema.name, plan.indexName, {
+      ...(prefixValues.length > 0 ? { prefixValues } : {}),
+      ...(lower !== undefined ? { lower } : {}),
+      ...(upper !== undefined ? { upper } : {}),
+      reverse: plan.reverse,
+      ...(plan.canPushdownLimit && pushdownLimit !== null
+        ? { limit: pushdownLimit }
+        : {}),
+    });
+
+    return {
+      rows,
+      usedIndex: plan.indexName,
+      orderSatisfied: plan.orderSatisfied,
+    };
+  });
+
+const planConjunctiveScan = (
   reader: ReadableEngine,
   schema: TableSchema,
   where: WhereExpr | null,
@@ -493,36 +1009,7 @@ const planAndScanCandidates = (
     const { byColumn, hasResidualNonIndexClauses } =
       collectConjunctivePredicates(where);
 
-    const pkConstraints = byColumn.get(schema.primaryKey);
-    if (pkConstraints !== undefined && pkConstraints.equalities.length > 0) {
-      const pkColumn = yield* findColumn(schema, schema.primaryKey);
-      const pkValue = (yield* resolveLiteralForColumn(
-        schema.name,
-        pkColumn,
-        pkConstraints.equalities[0]!,
-      )) as PrimaryKeyValue;
-      const found = yield* reader.getByPrimaryKey(schema.name, pkValue);
-      return {
-        rows: found === undefined ? [] : [found],
-        usedIndex: schema.primaryKey,
-        orderSatisfied: true,
-      };
-    }
-
     const secondaryIndexes = yield* reader.listIndexes(schema.name);
-
-    interface CandidatePlan {
-      readonly score: number;
-      readonly isPrimaryKey: boolean;
-      readonly indexName: string;
-      readonly columns: ReadonlyArray<string>;
-      readonly prefixEqCount: number;
-      readonly hasRange: boolean;
-      readonly orderSatisfied: boolean;
-      readonly reverse: boolean;
-      readonly canPushdownLimit: boolean;
-    }
-
     const candidates: Array<CandidatePlan> = [];
 
     const evaluateCandidate = (
@@ -544,17 +1031,23 @@ const planAndScanCandidates = (
 
       let hasLower = false;
       let hasUpper = false;
+      let hasInList = false;
       if (prefixEqCount < columns.length) {
-        const rangeColName = columns[prefixEqCount]!;
-        const rangePred = byColumn.get(rangeColName);
-        if (rangePred !== undefined) {
-          hasLower = rangePred.lowers.length > 0;
-          hasUpper = rangePred.uppers.length > 0;
+        const nextColName = columns[prefixEqCount]!;
+        const nextPred = byColumn.get(nextColName);
+        if (nextPred !== undefined) {
+          hasLower = nextPred.lowers.length > 0;
+          hasUpper = nextPred.uppers.length > 0;
+          if (!hasLower && !hasUpper && nextPred.inLists.length > 0) {
+            hasInList = true;
+          }
         }
       }
       const hasRange = hasLower || hasUpper;
 
-      const orderCheck = checkIndexOrderMatch(columns, prefixEqCount, orderBy);
+      const orderCheck = hasInList
+        ? { matches: false, reverse: false }
+        : checkIndexOrderMatch(columns, prefixEqCount, orderBy);
       const orderSatisfied =
         orderBy.length === 0
           ? false
@@ -562,7 +1055,9 @@ const planAndScanCandidates = (
             (unique && prefixEqCount === columns.length);
 
       let score = 0;
-      if (unique && prefixEqCount === columns.length) {
+      if (isPrimaryKey && prefixEqCount === 1) {
+        score = 1000;
+      } else if (unique && prefixEqCount === columns.length) {
         score = 900;
       } else {
         score += prefixEqCount * 100;
@@ -570,6 +1065,8 @@ const planAndScanCandidates = (
           score += 60;
         } else if (hasRange) {
           score += 40;
+        } else if (hasInList) {
+          score += 50;
         }
         if (orderCheck.matches) {
           score += 30;
@@ -581,17 +1078,17 @@ const planAndScanCandidates = (
       }
 
       const coveredColumns = new Set<string>(columns.slice(0, prefixEqCount));
-      if (hasRange) {
+      if (hasRange || hasInList) {
         coveredColumns.add(columns[prefixEqCount]!);
       }
 
-      let allWhereCovered = !hasResidualNonIndexClauses;
+      let allWhereCovered = !hasResidualNonIndexClauses && !hasInList;
       for (const [colName, pred] of byColumn.entries()) {
         if (!coveredColumns.has(colName)) {
           allWhereCovered = false;
           break;
         }
-        if (pred.equalities.length > 1) {
+        if (pred.equalities.length > 1 || pred.inLists.length > 0) {
           allWhereCovered = false;
           break;
         }
@@ -625,9 +1122,11 @@ const planAndScanCandidates = (
         columns,
         prefixEqCount,
         hasRange,
+        hasInList,
         orderSatisfied,
         reverse: orderCheck.reverse,
         canPushdownLimit,
+        coveredColumns,
       });
     };
 
@@ -648,103 +1147,158 @@ const planAndScanCandidates = (
       };
     }
 
-    if (best.isPrimaryKey) {
-      const pkCol = yield* findColumn(schema, schema.primaryKey);
-      let lower:
-        | { readonly value: PrimaryKeyValue; readonly inclusive: boolean }
-        | undefined;
-      let upper:
-        | { readonly value: PrimaryKeyValue; readonly inclusive: boolean }
-        | undefined;
+    if (best.score < 900 && best.coveredColumns.size > 0) {
+      const intersectingPlans: Array<CandidatePlan> = [best];
+      const covered = new Set<string>(best.coveredColumns);
 
-      if (best.hasRange && pkConstraints !== undefined) {
-        const resolved = yield* resolveTightestRangeBounds(
-          schema.name,
-          pkCol,
-          pkConstraints,
-        );
-        if (resolved.impossible) {
-          return {
-            rows: [],
-            usedIndex: schema.primaryKey,
-            orderSatisfied: best.orderSatisfied,
-          };
+      for (let i = 1; i < candidates.length; i += 1) {
+        const nextPlan = candidates[i]!;
+        if (nextPlan.coveredColumns.size === 0) {
+          continue;
         }
-        if (resolved.lower !== undefined) {
-          lower = {
-            value: resolved.lower.value as PrimaryKeyValue,
-            inclusive: resolved.lower.inclusive,
-          };
+        let addsNewColumn = false;
+        for (const col of nextPlan.coveredColumns) {
+          if (!covered.has(col)) {
+            addsNewColumn = true;
+            break;
+          }
         }
-        if (resolved.upper !== undefined) {
-          upper = {
-            value: resolved.upper.value as PrimaryKeyValue,
-            inclusive: resolved.upper.inclusive,
-          };
+        if (addsNewColumn) {
+          intersectingPlans.push(nextPlan);
+          for (const col of nextPlan.coveredColumns) {
+            covered.add(col);
+          }
         }
       }
 
-      const rows = yield* reader.scanPrimaryKeyRange(schema.name, {
-        ...(lower !== undefined ? { lower } : {}),
-        ...(upper !== undefined ? { upper } : {}),
-        reverse: best.reverse,
-        ...(best.canPushdownLimit && pushdownLimit !== null
-          ? { limit: pushdownLimit }
-          : {}),
-      });
-      return {
-        rows,
-        usedIndex: schema.primaryKey,
-        orderSatisfied: best.orderSatisfied,
-      };
-    }
+      if (intersectingPlans.length >= 2) {
+        const pkCol = yield* findColumn(schema, schema.primaryKey);
+        const resultSets: Array<{
+          readonly name: string;
+          readonly map: Map<string, RowRecord>;
+        }> = [];
 
-    const prefixValues: Array<SqlValue> = [];
-    for (let i = 0; i < best.prefixEqCount; i += 1) {
-      const colName = best.columns[i]!;
-      const colDef = yield* findColumn(schema, colName);
-      const litVal = byColumn.get(colName)!.equalities[0]!;
-      prefixValues.push(
-        yield* resolveLiteralForColumn(schema.name, colDef, litVal),
-      );
-    }
+        for (const plan of intersectingPlans) {
+          const scanned = yield* executeCandidatePlan(
+            reader,
+            schema,
+            byColumn,
+            plan,
+            null,
+          );
+          const map = new Map<string, RowRecord>();
+          for (const row of scanned.rows) {
+            const pkKey = encodeTypedIndexKey(
+              pkCol.type,
+              row[schema.primaryKey] as PrimaryKeyValue,
+            );
+            map.set(pkKey, row);
+          }
+          resultSets.push({ name: plan.indexName, map });
+        }
 
-    let lower: RangeColumnBound | undefined;
-    let upper: RangeColumnBound | undefined;
-    if (best.hasRange) {
-      const rangeColName = best.columns[best.prefixEqCount]!;
-      const rangeColDef = yield* findColumn(schema, rangeColName);
-      const resolved = yield* resolveTightestRangeBounds(
-        schema.name,
-        rangeColDef,
-        byColumn.get(rangeColName)!,
-      );
-      if (resolved.impossible) {
+        const orderedBySize = [...resultSets].sort(
+          (a, b) => a.map.size - b.map.size,
+        );
+        const smallest = orderedBySize[0]!;
+        const intersected: Array<RowRecord> = [];
+
+        for (const [pkKey, row] of smallest.map.entries()) {
+          let presentInAll = true;
+          for (let i = 1; i < orderedBySize.length; i += 1) {
+            if (!orderedBySize[i]!.map.has(pkKey)) {
+              presentInAll = false;
+              break;
+            }
+          }
+          if (presentInAll) {
+            intersected.push(row);
+          }
+        }
+
         return {
-          rows: [],
-          usedIndex: best.indexName,
-          orderSatisfied: best.orderSatisfied,
+          rows: intersected,
+          usedIndex: intersectingPlans.map((p) => p.indexName).join("&"),
+          orderSatisfied: false,
         };
       }
-      lower = resolved.lower;
-      upper = resolved.upper;
     }
 
-    const rows = yield* reader.scanIndexRange(schema.name, best.indexName, {
-      ...(prefixValues.length > 0 ? { prefixValues } : {}),
-      ...(lower !== undefined ? { lower } : {}),
-      ...(upper !== undefined ? { upper } : {}),
-      reverse: best.reverse,
-      ...(best.canPushdownLimit && pushdownLimit !== null
-        ? { limit: pushdownLimit }
-        : {}),
-    });
+    return yield* executeCandidatePlan(
+      reader,
+      schema,
+      byColumn,
+      best,
+      pushdownLimit,
+    );
+  });
 
-    return {
-      rows,
-      usedIndex: best.indexName,
-      orderSatisfied: best.orderSatisfied,
-    };
+const planAndScanCandidates = (
+  reader: ReadableEngine,
+  schema: TableSchema,
+  where: WhereExpr | null,
+  orderBy: ReadonlyArray<OrderByClause>,
+  pushdownLimit: number | null,
+): Effect.Effect<
+  PlannedScan,
+  QueryExecutionError | SchemaError | TableNotFoundError | IndexNotFoundError
+> =>
+  Effect.gen(function* () {
+    if (where !== null && where.kind === "LOGICAL" && where.operator === "OR") {
+      const branches = flattenOrBranches(where);
+      const branchScans: Array<PlannedScan> = [];
+      let allIndexed = true;
+
+      for (const branch of branches) {
+        const scan = yield* planConjunctiveScan(
+          reader,
+          schema,
+          branch,
+          [],
+          null,
+        );
+        if (scan.usedIndex === null) {
+          allIndexed = false;
+          break;
+        }
+        branchScans.push(scan);
+      }
+
+      if (allIndexed) {
+        const pkCol = yield* findColumn(schema, schema.primaryKey);
+        const unionMap = new Map<string, RowRecord>();
+        const usedIndexNames: Array<string> = [];
+        const seenNames = new Set<string>();
+
+        for (const scan of branchScans) {
+          if (scan.usedIndex !== null && !seenNames.has(scan.usedIndex)) {
+            seenNames.add(scan.usedIndex);
+            usedIndexNames.push(scan.usedIndex);
+          }
+          for (const row of scan.rows) {
+            const pkKey = encodeTypedIndexKey(
+              pkCol.type,
+              row[schema.primaryKey] as PrimaryKeyValue,
+            );
+            unionMap.set(pkKey, row);
+          }
+        }
+
+        return {
+          rows: Array.from(unionMap.values()),
+          usedIndex: usedIndexNames.join("|"),
+          orderSatisfied: false,
+        };
+      }
+    }
+
+    return yield* planConjunctiveScan(
+      reader,
+      schema,
+      where,
+      orderBy,
+      pushdownLimit,
+    );
   });
 
 const filterMatchingRows = (
@@ -784,14 +1338,250 @@ const filterMatchingRows = (
     };
   });
 
+const computeAggregateValue = (
+  schema: TableSchema,
+  groupRows: ReadonlyArray<RowRecord>,
+  fn: AggregateFunction,
+  column: string | "*",
+): Effect.Effect<SqlValue, QueryExecutionError | SchemaError> =>
+  Effect.gen(function* () {
+    if (fn === "COUNT") {
+      if (column === "*") {
+        return BigInt(groupRows.length);
+      }
+      yield* findColumn(schema, column);
+      let count = 0n;
+      for (const row of groupRows) {
+        if ((row[column] ?? null) !== null) {
+          count += 1n;
+        }
+      }
+      return count;
+    }
+
+    if (column === "*") {
+      return yield* Effect.fail(
+        new QueryExecutionError({
+          message: `Aggregate ${fn} does not accept '*'`,
+        }),
+      );
+    }
+
+    const colDef = yield* findColumn(schema, column);
+
+    if (fn === "SUM") {
+      if (colDef.type !== "INTEGER" && colDef.type !== "REAL") {
+        return yield* Effect.fail(
+          new SchemaError({
+            tableName: schema.name,
+            columnName: column,
+            message: `SUM requires INTEGER or REAL column, received ${colDef.type}`,
+          }),
+        );
+      }
+      if (colDef.type === "INTEGER") {
+        let sum = 0n;
+        let hasValue = false;
+        for (const row of groupRows) {
+          const val = row[column] ?? null;
+          if (val !== null) {
+            sum += val as bigint;
+            hasValue = true;
+          }
+        }
+        return hasValue ? sum : null;
+      }
+      let sum = 0;
+      let hasValue = false;
+      for (const row of groupRows) {
+        const val = row[column] ?? null;
+        if (val !== null) {
+          sum += val as number;
+          hasValue = true;
+        }
+      }
+      return hasValue ? sum : null;
+    }
+
+    if (fn === "AVG") {
+      if (colDef.type !== "INTEGER" && colDef.type !== "REAL") {
+        return yield* Effect.fail(
+          new SchemaError({
+            tableName: schema.name,
+            columnName: column,
+            message: `AVG requires INTEGER or REAL column, received ${colDef.type}`,
+          }),
+        );
+      }
+      let count = 0;
+      if (colDef.type === "INTEGER") {
+        let sum = 0n;
+        for (const row of groupRows) {
+          const val = row[column] ?? null;
+          if (val !== null) {
+            sum += val as bigint;
+            count += 1;
+          }
+        }
+        return count === 0 ? null : Number(sum) / count;
+      }
+      let sum = 0;
+      for (const row of groupRows) {
+        const val = row[column] ?? null;
+        if (val !== null) {
+          sum += val as number;
+          count += 1;
+        }
+      }
+      return count === 0 ? null : sum / count;
+    }
+
+    let best: SqlValue = null;
+    for (const row of groupRows) {
+      const val = row[column] ?? null;
+      if (val === null) {
+        continue;
+      }
+      if (best === null) {
+        best = cloneSqlValue(val);
+      } else {
+        const cmp = compareNonNullValues(val, best);
+        if ((fn === "MIN" && cmp < 0) || (fn === "MAX" && cmp > 0)) {
+          best = cloneSqlValue(val);
+        }
+      }
+    }
+    return best;
+  });
+
+const resolveHavingLiteral = (
+  literal: SqlLiteral,
+): Effect.Effect<SqlValue, QueryExecutionError> => {
+  switch (literal.kind) {
+    case "NULL":
+      return Effect.succeed(null);
+    case "INTEGER":
+      return Effect.succeed(literal.value);
+    case "REAL":
+      return Effect.succeed(literal.value);
+    case "TEXT":
+      return Effect.succeed(literal.value);
+    case "BOOLEAN":
+      return Effect.succeed(literal.value);
+    case "BLOB":
+      return Effect.succeed(literal.value.slice());
+    case "PARAM":
+      return Effect.fail(
+        new QueryExecutionError({
+          message: `Unbound parameter at index ${literal.index}`,
+        }),
+      );
+  }
+};
+
+const evaluateHaving = (
+  schema: TableSchema,
+  groupRows: ReadonlyArray<RowRecord>,
+  groupKeyRow: RowRecord,
+  expr: HavingExpr,
+): Effect.Effect<boolean, QueryExecutionError | SchemaError> => {
+  if (expr.kind === "LOGICAL") {
+    return Effect.gen(function* () {
+      const left = yield* evaluateHaving(
+        schema,
+        groupRows,
+        groupKeyRow,
+        expr.left,
+      );
+      if (expr.operator === "AND") {
+        return left
+          ? yield* evaluateHaving(schema, groupRows, groupKeyRow, expr.right)
+          : false;
+      }
+      return left
+        ? true
+        : yield* evaluateHaving(schema, groupRows, groupKeyRow, expr.right);
+    });
+  }
+
+  return Effect.gen(function* () {
+    const target: HavingTarget = expr.target;
+    const leftVal =
+      target.kind === "AGGREGATE"
+        ? yield* computeAggregateValue(
+            schema,
+            groupRows,
+            target.fn,
+            target.column,
+          )
+        : (groupKeyRow[target.column] ?? null);
+    const rightVal = yield* resolveHavingLiteral(expr.value);
+    if (leftVal === null || rightVal === null) {
+      return false;
+    }
+    const ordering = compareNonNullValues(leftVal, rightVal);
+    return applyComparison(expr.operator, ordering);
+  });
+};
+
+const sortRows = (
+  rows: ReadonlyArray<RowRecord>,
+  orderBy: ReadonlyArray<OrderByClause>,
+): Array<RowRecord> => {
+  const sorted = [...rows];
+  if (orderBy.length === 0) {
+    return sorted;
+  }
+  sorted.sort((leftRow, rightRow) => {
+    for (const clause of orderBy) {
+      const leftVal = leftRow[clause.column] ?? null;
+      const rightVal = rightRow[clause.column] ?? null;
+      let comparison = 0;
+      if (leftVal === null && rightVal === null) {
+        comparison = 0;
+      } else if (leftVal === null) {
+        comparison = -1;
+      } else if (rightVal === null) {
+        comparison = 1;
+      } else {
+        comparison = compareNonNullValues(leftVal, rightVal);
+      }
+      if (comparison !== 0) {
+        return clause.direction === "ASC" ? comparison : -comparison;
+      }
+    }
+    return 0;
+  });
+  return sorted;
+};
+
 const executeCreateTableInTx = (
   tx: TransactionContext,
   statement: CreateTableStatement,
 ): Effect.Effect<CreateTableResult, SchemaError | TableAlreadyExistsError> =>
-  Effect.map(tx.createTable(statement.schema), (schema) => ({
-    kind: "CREATE_TABLE" as const,
-    schema,
-  }));
+  Effect.map(
+    tx.createTable(
+      statement.schema,
+      statement.ifNotExists === true ? { ifNotExists: true } : undefined,
+    ),
+    (schema) => ({
+      kind: "CREATE_TABLE" as const,
+      schema,
+    }),
+  );
+
+const executeDropTableInTx = (
+  tx: TransactionContext,
+  statement: DropTableStatement,
+): Effect.Effect<DropTableResult, TableNotFoundError> =>
+  Effect.map(
+    tx.dropTable(statement.table, { ifExists: statement.ifExists }),
+    (dropped) => ({
+      kind: "DROP_TABLE" as const,
+      table: statement.table,
+      dropped,
+    }),
+  );
 
 const executeCreateIndexInTx = (
   tx: TransactionContext,
@@ -984,6 +1774,124 @@ const executeDeleteInTx = (
     };
   });
 
+const executeAggregateSelect = (
+  reader: ReadableEngine,
+  schema: TableSchema,
+  statement: SelectStatement,
+): Effect.Effect<
+  SelectResult,
+  QueryExecutionError | SchemaError | TableNotFoundError | IndexNotFoundError
+> =>
+  Effect.gen(function* () {
+    const groupByCols = statement.groupBy ?? [];
+    const groupColDefs: Array<ColumnDefinition> = [];
+    for (const colName of groupByCols) {
+      groupColDefs.push(yield* findColumn(schema, colName));
+    }
+
+    const items: ReadonlyArray<SelectItem> =
+      statement.selectItems !== undefined
+        ? statement.selectItems
+        : statement.columns === "*"
+          ? schema.columns.map((c) => ({ kind: "COLUMN" as const, column: c.name }))
+          : statement.columns.map((c) => ({ kind: "COLUMN" as const, column: c }));
+
+    for (const item of items) {
+      if (item.kind === "COLUMN") {
+        yield* findColumn(schema, item.column);
+      } else if (item.column !== "*") {
+        yield* findColumn(schema, item.column);
+      }
+    }
+
+    const { rows: filtered, usedIndex } = yield* filterMatchingRows(
+      reader,
+      schema,
+      statement.where,
+      [],
+      null,
+    );
+
+    const groups = new Map<
+      string,
+      { readonly keyRow: RowRecord; readonly rows: Array<RowRecord> }
+    >();
+
+    if (groupByCols.length === 0) {
+      groups.set("__ALL__", { keyRow: {}, rows: [...filtered] });
+    } else {
+      for (const row of filtered) {
+        const keyParts: Array<string> = [];
+        const keyRow: RowRecord = {};
+        for (const colDef of groupColDefs) {
+          const val = row[colDef.name] ?? null;
+          keyParts.push(encodeTypedIndexKey(colDef.type, val));
+          keyRow[colDef.name] = cloneSqlValue(val);
+        }
+        const compositeKey = keyParts.join("\u0000");
+        let bucket = groups.get(compositeKey);
+        if (bucket === undefined) {
+          bucket = { keyRow, rows: [] };
+          groups.set(compositeKey, bucket);
+        }
+        bucket.rows.push(row);
+      }
+    }
+
+    const outputRows: Array<RowRecord> = [];
+    for (const group of groups.values()) {
+      if (statement.having !== undefined && statement.having !== null) {
+        const keep = yield* evaluateHaving(
+          schema,
+          group.rows,
+          group.keyRow,
+          statement.having,
+        );
+        if (!keep) {
+          continue;
+        }
+      }
+
+      const projected: RowRecord = {};
+      for (const item of items) {
+        const outputKey =
+          item.alias !== undefined
+            ? item.alias
+            : item.kind === "COLUMN"
+              ? item.column
+              : `${item.fn}(${item.column})`;
+        if (item.kind === "COLUMN") {
+          const sampleVal =
+            group.keyRow[item.column] ??
+            group.rows[0]?.[item.column] ??
+            null;
+          projected[outputKey] = cloneSqlValue(sampleVal);
+        } else {
+          projected[outputKey] = yield* computeAggregateValue(
+            schema,
+            group.rows,
+            item.fn,
+            item.column,
+          );
+        }
+      }
+      outputRows.push(projected);
+    }
+
+    const sorted = sortRows(outputRows, statement.orderBy);
+    const startOffset = statement.offset ?? 0;
+    const sliced =
+      statement.limit === null
+        ? sorted.slice(startOffset)
+        : sorted.slice(startOffset, startOffset + statement.limit);
+
+    return {
+      kind: "SELECT" as const,
+      rows: sliced,
+      usedIndex,
+    };
+  });
+
 const executeSelectWithReader = (
   reader: ReadableEngine,
   statement: SelectStatement,
@@ -993,16 +1901,6 @@ const executeSelectWithReader = (
 > =>
   Effect.gen(function* () {
     const schema = yield* reader.getTableSchema(statement.table);
-
-    if (statement.columns !== "*") {
-      for (const colName of statement.columns) {
-        yield* findColumn(schema, colName);
-      }
-    }
-
-    for (const orderClause of statement.orderBy) {
-      yield* findColumn(schema, orderClause.column);
-    }
 
     if (
       statement.limit !== null &&
@@ -1026,6 +1924,47 @@ const executeSelectWithReader = (
       );
     }
 
+    const hasAggregates =
+      (statement.groupBy !== undefined && statement.groupBy.length > 0) ||
+      (statement.selectItems !== undefined &&
+        statement.selectItems.some((item) => item.kind === "AGGREGATE"));
+
+    if (hasAggregates) {
+      return yield* executeAggregateSelect(reader, schema, statement);
+    }
+
+    if (statement.selectItems !== undefined) {
+      for (const item of statement.selectItems) {
+        if (item.kind === "COLUMN") {
+          yield* findColumn(schema, item.column);
+        }
+      }
+    } else if (statement.columns !== "*") {
+      for (const colName of statement.columns) {
+        yield* findColumn(schema, colName);
+      }
+    }
+
+    const aliasToColumn = new Map<string, string>();
+    if (statement.selectItems !== undefined) {
+      for (const item of statement.selectItems) {
+        if (item.kind === "COLUMN" && item.alias !== undefined) {
+          aliasToColumn.set(item.alias, item.column);
+        }
+      }
+    }
+
+    const resolvedOrderBy: ReadonlyArray<OrderByClause> = statement.orderBy.map(
+      (clause) => ({
+        column: aliasToColumn.get(clause.column) ?? clause.column,
+        direction: clause.direction,
+      }),
+    );
+
+    for (const orderClause of resolvedOrderBy) {
+      yield* findColumn(schema, orderClause.column);
+    }
+
     const startOffset = statement.offset ?? 0;
     const pushdownLimit =
       statement.limit !== null ? startOffset + statement.limit : null;
@@ -1035,33 +1974,13 @@ const executeSelectWithReader = (
         reader,
         schema,
         statement.where,
-        statement.orderBy,
+        resolvedOrderBy,
         pushdownLimit,
       );
 
-    const sorted = [...filtered];
-    if (statement.orderBy.length > 0 && !orderSatisfied) {
-      sorted.sort((leftRow, rightRow) => {
-        for (const clause of statement.orderBy) {
-          const leftVal = leftRow[clause.column] ?? null;
-          const rightVal = rightRow[clause.column] ?? null;
-          let comparison = 0;
-          if (leftVal === null && rightVal === null) {
-            comparison = 0;
-          } else if (leftVal === null) {
-            comparison = -1;
-          } else if (rightVal === null) {
-            comparison = 1;
-          } else {
-            comparison = compareNonNullValues(leftVal, rightVal);
-          }
-          if (comparison !== 0) {
-            return clause.direction === "ASC" ? comparison : -comparison;
-          }
-        }
-        return 0;
-      });
-    }
+    const sorted = orderSatisfied
+      ? [...filtered]
+      : sortRows(filtered, resolvedOrderBy);
 
     const sliced =
       statement.limit === null
@@ -1069,15 +1988,26 @@ const executeSelectWithReader = (
         : sorted.slice(startOffset, startOffset + statement.limit);
 
     const projected =
-      statement.columns === "*"
-        ? sliced.map(cloneRow)
-        : sliced.map((row) => {
+      statement.selectItems !== undefined
+        ? sliced.map((row) => {
             const projection: RowRecord = {};
-            for (const colName of statement.columns as ReadonlyArray<string>) {
-              projection[colName] = cloneSqlValue(row[colName] ?? null);
+            for (const item of statement.selectItems!) {
+              if (item.kind === "COLUMN") {
+                const outKey = item.alias ?? item.column;
+                projection[outKey] = cloneSqlValue(row[item.column] ?? null);
+              }
             }
             return projection;
-          });
+          })
+        : statement.columns === "*"
+          ? sliced.map(cloneRow)
+          : sliced.map((row) => {
+              const projection: RowRecord = {};
+              for (const colName of statement.columns as ReadonlyArray<string>) {
+                projection[colName] = cloneSqlValue(row[colName] ?? null);
+              }
+              return projection;
+            });
 
     return {
       kind: "SELECT" as const,
@@ -1089,54 +2019,61 @@ const executeSelectWithReader = (
 export const executeStatementInTx = (
   tx: TransactionContext,
   statement: QueryStatement,
-): Effect.Effect<QueryResult, Exclude<StatementExecutionError, StorageError>> => {
-  switch (statement.kind) {
-    case "CREATE_TABLE":
-      return executeCreateTableInTx(tx, statement);
-    case "CREATE_INDEX":
-      return executeCreateIndexInTx(tx, statement);
-    case "DROP_INDEX":
-      return executeDropIndexInTx(tx, statement);
-    case "INSERT":
-      return executeInsertInTx(tx, statement);
-    case "UPDATE":
-      return executeUpdateInTx(tx, statement);
-    case "DELETE":
-      return executeDeleteInTx(tx, statement);
-    case "SELECT":
-      return executeSelectWithReader(tx, statement);
-  }
-};
+  params?: ReadonlyArray<SqlValue>,
+): Effect.Effect<QueryResult, Exclude<StatementExecutionError, StorageError>> =>
+  Effect.gen(function* () {
+    const bound = yield* bindStatementParams(statement, params);
+    switch (bound.kind) {
+      case "CREATE_TABLE":
+        return yield* executeCreateTableInTx(tx, bound);
+      case "DROP_TABLE":
+        return yield* executeDropTableInTx(tx, bound);
+      case "CREATE_INDEX":
+        return yield* executeCreateIndexInTx(tx, bound);
+      case "DROP_INDEX":
+        return yield* executeDropIndexInTx(tx, bound);
+      case "INSERT":
+        return yield* executeInsertInTx(tx, bound);
+      case "UPDATE":
+        return yield* executeUpdateInTx(tx, bound);
+      case "DELETE":
+        return yield* executeDeleteInTx(tx, bound);
+      case "SELECT":
+        return yield* executeSelectWithReader(tx, bound);
+    }
+  });
 
 export const executeStatement = (
   statement: QueryStatement,
+  params?: ReadonlyArray<SqlValue>,
 ): Effect.Effect<QueryResult, StatementExecutionError, Engine> =>
   Effect.gen(function* () {
     const engine = yield* Engine;
-    if (statement.kind === "SELECT") {
-      return yield* executeSelectWithReader(engine, statement);
+    const bound = yield* bindStatementParams(statement, params);
+    if (bound.kind === "SELECT") {
+      return yield* executeSelectWithReader(engine, bound);
     }
-    return yield* engine.transaction((tx) =>
-      executeStatementInTx(tx, statement),
-    );
+    return yield* engine.transaction((tx) => executeStatementInTx(tx, bound));
   });
 
 export const executeSql = (
   sql: string,
+  params?: ReadonlyArray<SqlValue>,
 ): Effect.Effect<QueryResult, SqlExecutionError, Engine> =>
   Effect.gen(function* () {
     const statement = yield* parseSql(sql);
-    return yield* executeStatement(statement);
+    return yield* executeStatement(statement, params);
   });
 
 export const executeSqlInTx = (
   tx: TransactionContext,
   sql: string,
+  params?: ReadonlyArray<SqlValue>,
 ): Effect.Effect<
   QueryResult,
   Exclude<StatementExecutionError, StorageError> | SqlLexError | SqlParseError
 > =>
   Effect.gen(function* () {
     const statement = yield* parseSql(sql);
-    return yield* executeStatementInTx(tx, statement);
+    return yield* executeStatementInTx(tx, statement, params);
   });

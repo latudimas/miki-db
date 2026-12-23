@@ -13,6 +13,7 @@ export type TokenKind =
   | "LPAREN"
   | "RPAREN"
   | "STAR"
+  | "QUESTION"
   | "SEMICOLON"
   | "EOF";
 
@@ -26,6 +27,8 @@ const SQL_KEYWORDS = new Set<string>([
   "CREATE",
   "TABLE",
   "DROP",
+  "IF",
+  "EXISTS",
   "UNIQUE",
   "ON",
   "PRIMARY",
@@ -40,17 +43,28 @@ const SQL_KEYWORDS = new Set<string>([
   "SET",
   "DELETE",
   "SELECT",
+  "AS",
   "FROM",
   "WHERE",
+  "BETWEEN",
+  "IN",
+  "LIKE",
   "AND",
   "OR",
   "IS",
+  "GROUP",
+  "HAVING",
   "ORDER",
   "BY",
   "ASC",
   "DESC",
   "LIMIT",
   "OFFSET",
+  "COUNT",
+  "SUM",
+  "MIN",
+  "MAX",
+  "AVG",
   "TRUE",
   "FALSE",
   "INTEGER",
@@ -112,6 +126,12 @@ export const tokenizeSql = (
 
     if (char === "*") {
       tokens.push({ kind: "STAR", value: "*", position: cursor });
+      cursor += 1;
+      continue;
+    }
+
+    if (char === "?") {
+      tokens.push({ kind: "QUESTION", value: "?", position: cursor });
       cursor += 1;
       continue;
     }

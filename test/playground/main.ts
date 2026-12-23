@@ -213,6 +213,15 @@ const renderQueryResult = (result: QueryResult, elapsedMs: number): void => {
       outputTable.innerHTML = "";
       showSuccess(`Created table '${result.schema.name}'`, timing);
       break;
+    case "DROP_TABLE":
+      outputTable.innerHTML = "";
+      showSuccess(
+        result.dropped
+          ? `Dropped table '${result.table}'`
+          : `Table '${result.table}' did not exist`,
+        timing,
+      );
+      break;
     case "CREATE_INDEX":
       outputTable.innerHTML = "";
       showSuccess(

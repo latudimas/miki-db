@@ -44,11 +44,24 @@ interface StagedWalEntry {
   readonly schema?: TableSchema;
 }
 
+export interface CreateTableOptions {
+  readonly ifNotExists?: boolean;
+}
+
+export interface DropTableOptions {
+  readonly ifExists?: boolean;
+}
+
 export interface TransactionContext {
   readonly txId: bigint;
   readonly createTable: (
     schema: TableSchema,
+    options?: CreateTableOptions,
   ) => Effect.Effect<TableSchema, SchemaError | TableAlreadyExistsError>;
+  readonly dropTable: (
+    tableName: string,
+    options?: DropTableOptions,
+  ) => Effect.Effect<boolean, TableNotFoundError>;
   readonly createIndex: (
     tableName: string,
     definition: IndexDefinition,
@@ -137,10 +150,15 @@ export interface EngineShape {
   ) => Effect.Effect<A, E | StorageError, R>;
   readonly createTable: (
     schema: TableSchema,
+    options?: CreateTableOptions,
   ) => Effect.Effect<
     TableSchema,
     SchemaError | TableAlreadyExistsError | StorageError
   >;
+  readonly dropTable: (
+    tableName: string,
+    options?: DropTableOptions,
+  ) => Effect.Effect<boolean, TableNotFoundError | StorageError>;
   readonly createIndex: (
     tableName: string,
     definition: IndexDefinition,
@@ -312,8 +330,17 @@ export const makeEngineWithOptions = (
 
           const txContext: TransactionContext = {
             txId,
-            createTable: (schema) =>
+            createTable: (schema, createOptions) =>
               Effect.gen(function* () {
+                if (
+                  createOptions?.ifNotExists === true &&
+                  stagedState.hasTable(schema.name)
+                ) {
+                  const existing = yield* stagedState.getTable(schema.name).pipe(
+                    Effect.orDie,
+                  );
+                  return cloneTableSchema(existing.schema);
+                }
                 const store = yield* stagedState.createTable(schema);
                 const validatedSchema = cloneTableSchema(store.schema);
                 stagedWal.push({
@@ -324,6 +351,25 @@ export const makeEngineWithOptions = (
                   },
                 });
                 return validatedSchema;
+              }),
+
+            dropTable: (tableName, dropOptions) =>
+              Effect.gen(function* () {
+                if (
+                  dropOptions?.ifExists === true &&
+                  !stagedState.hasTable(tableName)
+                ) {
+                  return false;
+                }
+                yield* stagedState.dropTable(tableName);
+                stagedWal.push({
+                  record: {
+                    kind: "DROP_TABLE",
+                    txId,
+                    tableName,
+                  },
+                });
+                return true;
               }),
 
             createIndex: (tableName, definition) =>
@@ -495,7 +541,10 @@ export const makeEngineWithOptions = (
       recoveryReport: replayOutcome.report,
       checkpoint: () => writeSemaphore.withPermit(runCheckpointLocked()),
       transaction,
-      createTable: (schema) => transaction((tx) => tx.createTable(schema)),
+      createTable: (schema, createOptions) =>
+        transaction((tx) => tx.createTable(schema, createOptions)),
+      dropTable: (tableName, dropOptions) =>
+        transaction((tx) => tx.dropTable(tableName, dropOptions)),
       createIndex: (tableName, definition) =>
         transaction((tx) => tx.createIndex(tableName, definition)),
       dropIndex: (indexName, tableName) =>

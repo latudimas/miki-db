@@ -53,6 +53,11 @@ export type WalRecord =
       readonly txId: bigint;
       readonly tableName: string;
       readonly indexName: string;
+    }
+  | {
+      readonly kind: "DROP_TABLE";
+      readonly txId: bigint;
+      readonly tableName: string;
     };
 
 const VALUE_TAG_NULL = 0x00;
@@ -422,6 +427,13 @@ export const encodeWalRecordFrame = (
         payload: writer.finish(),
       };
     }
+    case "DROP_TABLE": {
+      writer.writeString(record.tableName);
+      return {
+        opType: WalOpType.DropTable,
+        payload: writer.finish(),
+      };
+    }
   }
 };
 
@@ -567,6 +579,15 @@ export const decodeWalRecordFrame = (
           txId,
           tableName,
           indexName,
+        };
+      }
+      case WalOpType.DropTable: {
+        const tableName = yield* reader.readString();
+        yield* reader.ensureExhausted();
+        return {
+          kind: "DROP_TABLE",
+          txId,
+          tableName,
         };
       }
       case WalOpType.Snapshot: {

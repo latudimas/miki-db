@@ -6,7 +6,7 @@ import type {
 import type { OutboxRecord } from "../outbox/types";
 import type { QueryStatement } from "../query/ast";
 import type { QueryResult } from "../query/executor";
-import type { TableSchema } from "../schema/types";
+import type { SqlValue, TableSchema } from "../schema/types";
 import type {
   OpenDatabaseResponseData,
   WorkerRequest,
@@ -46,9 +46,11 @@ export interface WorkerDatabaseClient {
   ) => Effect.Effect<OpenDatabaseResponseData, WorkerClientError>;
   readonly executeSql: (
     sql: string,
+    params?: ReadonlyArray<SqlValue>,
   ) => Effect.Effect<QueryResult, WorkerClientError>;
   readonly executeStatement: (
     statement: QueryStatement,
+    params?: ReadonlyArray<SqlValue>,
   ) => Effect.Effect<QueryResult, WorkerClientError>;
   readonly listTables: () => Effect.Effect<
     ReadonlyArray<TableSchema>,
@@ -81,8 +83,16 @@ type RequestPayload =
       readonly trackedTables?: ReadonlyArray<string>;
       readonly autoCompaction?: AutoCompactionConfig;
     }
-  | { readonly kind: "EXEC_SQL"; readonly sql: string }
-  | { readonly kind: "EXEC_STATEMENT"; readonly statement: QueryStatement }
+  | {
+      readonly kind: "EXEC_SQL";
+      readonly sql: string;
+      readonly params?: ReadonlyArray<SqlValue>;
+    }
+  | {
+      readonly kind: "EXEC_STATEMENT";
+      readonly statement: QueryStatement;
+      readonly params?: ReadonlyArray<SqlValue>;
+    }
   | { readonly kind: "LIST_TABLES" }
   | { readonly kind: "OUTBOX_PENDING" }
   | { readonly kind: "OUTBOX_ACK"; readonly seq: bigint }
@@ -168,9 +178,18 @@ export const makeWorkerClient = (worker: WorkerLike): WorkerDatabaseClient => {
           ? { autoCompaction: options.autoCompaction }
           : {}),
       }),
-    executeSql: (sql) => send<QueryResult>({ kind: "EXEC_SQL", sql }),
-    executeStatement: (statement) =>
-      send<QueryResult>({ kind: "EXEC_STATEMENT", statement }),
+    executeSql: (sql, params) =>
+      send<QueryResult>({
+        kind: "EXEC_SQL",
+        sql,
+        ...(params !== undefined ? { params } : {}),
+      }),
+    executeStatement: (statement, params) =>
+      send<QueryResult>({
+        kind: "EXEC_STATEMENT",
+        statement,
+        ...(params !== undefined ? { params } : {}),
+      }),
     listTables: () =>
       send<ReadonlyArray<TableSchema>>({ kind: "LIST_TABLES" }),
     listPendingOutbox: () =>
