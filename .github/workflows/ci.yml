@@ -7,9 +7,9 @@ on:
 
 jobs:
   quint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v30
       - name: Typecheck and model-check all Quint specifications
         run: |
@@ -23,17 +23,29 @@ jobs:
           '
 
   test-and-build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v30
       - name: Install dependencies
         run: nix develop --command pnpm install --frozen-lockfile
       - name: Typecheck and build ESM + declarations
         run: nix develop --command sh -c 'pnpm typecheck && pnpm build'
-      - name: Run Node unit tests
+      - name: Run Node unit and fuzz tests
         run: nix develop --command pnpm exec vitest run --project unit
-      - name: Install Playwright browsers (Chromium & WebKit)
-        run: nix develop --command sh -c 'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=0 pnpm exec playwright install --with-deps chromium webkit'
-      - name: Run Chromium and WebKit OPFS browser tests
-        run: nix develop --command pnpm test:browser:all
+      - name: Install Playwright Chromium
+        run: nix develop --command sh -c 'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=0 pnpm exec playwright install --with-deps chromium'
+      - name: Run Chromium OPFS browser tests
+        run: nix develop --command pnpm test:browser
+
+  browser-webkit:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v30
+      - name: Install dependencies
+        run: nix develop --command pnpm install --frozen-lockfile
+      - name: Install Playwright WebKit
+        run: nix develop --command sh -c 'PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=0 pnpm exec playwright install webkit'
+      - name: Run WebKit (Safari) OPFS browser tests
+        run: nix develop --command pnpm test:browser:webkit
