@@ -2,7 +2,25 @@
   "name": "miki-db",
   "version": "0.0.1",
   "description": "Pure-TypeScript, zero-Wasm, browser-native relational database engine built with Effect-TS and backed by a binary WAL on OPFS",
+  "license": "MIT",
   "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/storage/worker-entry.d.ts",
+      "import": "./dist/worker.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "packageManager": "pnpm@12.9.0",
   "engines": {
     "node": ">=26.0.0",
@@ -10,8 +28,11 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && vite build --config vite.config.build.ts",
     "test": "vitest run --project unit --project browser",
     "test:browser": "vitest run --project browser",
+    "test:browser:webkit": "vitest run --project browser-webkit",
+    "test:browser:all": "vitest run --project browser --project browser-webkit",
     "bench": "vitest run --project bench",
     "playground": "vite --open /test/playground/",
     "quint:check": "quint typecheck specs/wal.qnt && quint typecheck specs/tx.qnt && quint typecheck specs/outbox.qnt && quint typecheck specs/btree.qnt && quint typecheck specs/compaction.qnt"

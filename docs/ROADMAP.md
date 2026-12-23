@@ -93,6 +93,6 @@ Check off tasks as they pass verification. Each phase includes a short **What Yo
 
 ## Phase 11 — Cross-Browser Verification, Fuzzing & Packaging
 *What you'll learn: Hardening the engine across browser engines and shipping a clean, typed ESM package.*
-- [ ] **11.1** Add WebKit (Safari) browser test target alongside Chromium in `vitest.config.ts`
-- [ ] **11.2** Add randomized crash-recovery and concurrency fuzz tests validating TypeScript behavior against Quint specs
-- [ ] **11.3** Configure ESM + `.d.ts` build (`dist/`), `package.json` `exports` map (including Web Worker entry), `LICENSE`, and GitHub Actions CI (`quint`, `typecheck`, `test`, `test:browser`)
+- [x] **11.1** Add WebKit (Safari) browser test target alongside Chromium in `vitest.config.ts`
+- [x] **11.2** Add randomized crash-recovery and concurrency fuzz tests validating TypeScript behavior against Quint specs
+- [x] **11.3** Configure ESM + `.d.ts` build (`dist/`), `package.json` `exports` map (including Web Worker entry), `LICENSE`, and GitHub Actions CI (`quint`, `typecheck`, `test`, `test:browser`)

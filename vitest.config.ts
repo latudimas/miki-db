@@ -1,6 +1,24 @@
 import { playwright } from "@vitest/browser-playwright";
 import { defineConfig } from "vitest/config";
 
+const isCi = Boolean(
+  (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.CI,
+);
+
+const chromiumProvider = playwright(
+  isCi
+    ? {}
+    : {
+        launchOptions: {
+          channel: "chrome",
+        },
+      },
+);
+
+const webkitProvider = playwright({
+  persistentContext: true,
+});
+
 export default defineConfig({
   test: {
     passWithNoTests: true,
@@ -26,12 +44,21 @@ export default defineConfig({
           browser: {
             enabled: true,
             headless: true,
-            provider: playwright({
-              launchOptions: {
-                channel: "chrome",
-              },
-            }),
+            provider: chromiumProvider,
             instances: [{ browser: "chromium" }],
+          },
+        },
+      },
+      {
+        test: {
+          name: "browser-webkit",
+          fileParallelism: false,
+          include: ["test/browser/**/*.test.ts"],
+          browser: {
+            enabled: true,
+            headless: true,
+            provider: webkitProvider,
+            instances: [{ browser: "webkit" }],
           },
         },
       },
