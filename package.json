@@ -1,6 +1,6 @@
 {
   "name": "@latudimas/miki-db",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "Pure-TypeScript, zero-Wasm, browser-native relational database engine built with Effect-TS and backed by a binary WAL on OPFS",
   "license": "MIT",
   "author": "latudimas",
