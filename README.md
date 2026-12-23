@@ -22,10 +22,10 @@ A pure-TypeScript, zero-Wasm, browser-native relational database engine built wi
 ## Installation
 
 ```bash
-pnpm add miki-db effect
+pnpm add @latudimas/miki-db effect
 ```
 
-*(Using directly before npm publication? See local/Git install options: `pnpm add ../mikidb` or `pnpm add github:latudimas/miki-db`.)*
+*(Or install the alpha preview: `pnpm add @latudimas/miki-db@alpha effect`.)*
 
 ---
 
@@ -33,17 +33,17 @@ pnpm add miki-db effect
 
 ### 1. Browser (OPFS + Web Worker + Multi-Tab Locks)
 
-Create a tiny worker entry file in your app (e.g. `src/db.worker.ts`) or import `miki-db/worker` directly:
+Create a tiny worker entry file in your app (e.g. `src/db.worker.ts`) or import `@latudimas/miki-db/worker` directly:
 
 ```ts
-import "miki-db/worker";
+import "@latudimas/miki-db/worker";
 ```
 
 Then connect from your main thread:
 
 ```ts
 import { Effect } from "effect";
-import { makeWorkerClient, type SelectResult } from "miki-db";
+import { makeWorkerClient, type SelectResult } from "@latudimas/miki-db";
 
 const worker = new Worker(new URL("./db.worker.ts", import.meta.url), {
   type: "module",
@@ -106,7 +106,7 @@ import {
   selectFrom,
   gte,
   type SelectResult,
-} from "miki-db";
+} from "@latudimas/miki-db";
 
 const storage = makeInMemoryStorage();
 const appLayer = Layer.provide(EngineLive, storage.layer);
