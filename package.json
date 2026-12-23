@@ -42,7 +42,8 @@
   "files": [
     "dist",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "LLMS.md"
   ],
   "packageManager": "pnpm@12.9.0",
   "engines": {

@@ -181,7 +181,7 @@ console.log(report.slot, report.walBytesBefore, report.walBytesAfter);
 ## Supported SQL & Data Types
 
 - **Data types:** `INTEGER` (`bigint`), `TEXT` (`string`), `REAL` (`number`), `BLOB` (`Uint8Array`), `BOOLEAN` (`0 | 1`)
-- **DDL:** `CREATE TABLE [IF NOT EXISTS]`, `DROP TABLE [IF EXISTS]`, `CREATE [UNIQUE] INDEX [IF NOT EXISTS]`, `DROP INDEX [IF EXISTS]`
+- **DDL:** `CREATE TABLE [IF NOT EXISTS]`, `DROP TABLE [IF EXISTS]`, `CREATE [UNIQUE] INDEX`, `DROP INDEX`
 - **DML:** `INSERT`, `UPDATE`, `DELETE` with `?` positional parameter bindings
 - **Queries:** `SELECT`, `WHERE` (`=`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `BETWEEN`, `IN`, `LIKE`, `IS [NOT] NULL`), `GROUP BY`, `HAVING`, `ORDER BY`, `LIMIT`, `OFFSET`, `EXPLAIN`
 - **Aggregates:** `COUNT`, `SUM` (`bigint`-safe for `INTEGER`), `MIN`, `MAX`, `AVG`
@@ -242,6 +242,7 @@ pnpm playground           # Launch interactive browser OPFS SQL playground
 
 ## Documentation
 
+- AI / Coding Agent Guide: [`LLMS.md`](./LLMS.md) *(shipped inside the npm package at `node_modules/@latudimas/miki-db/LLMS.md`)*
 - Architecture Decision Records: [`docs/adr/`](./docs/adr/)
 - Implementation Roadmap: [`docs/ROADMAP.md`](./docs/ROADMAP.md)
 - Benchmark Report: [`test/bench/BENCHMARK.md`](./test/bench/BENCHMARK.md)
