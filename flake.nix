@@ -16,7 +16,7 @@
     in
     {
       devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
+        default = pkgs.mkShellNoCC {
           packages = [
             pkgs.nodejs_26
             pkgs.pnpm_12
